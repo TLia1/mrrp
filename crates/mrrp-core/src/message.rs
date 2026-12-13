@@ -21,7 +21,7 @@ use crate::session::SessionId;
 use crate::state::State;
 
 /// The first message on a socket carries it.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The longest encoded message.
 pub const MAX_LEN: usize = 4096;
@@ -75,6 +75,9 @@ pub enum FromGreeter {
     FarewellShown,
     /// The answer to [`ToGreeter::Ping`].
     Alive,
+    /// After [`Self::FarewellShown`]: the session has drawn its first frame
+    /// over the last one of the login screen.
+    Covered,
 }
 
 /// Daemon to greeter.
@@ -86,15 +89,19 @@ pub enum ToGreeter {
     /// Carries the socket to the worker: [`Prompt`]s in, [`Answer`]s out.
     /// It may belong to an attempt that has been cancelled since.
     Conversation { attempt: u32 },
-    /// Accepted: say goodbye, then [`FromGreeter::FarewellShown`].
-    Starting { session: String },
+    /// Accepted: say goodbye, then [`FromGreeter::FarewellShown`]. When this
+    /// VT is in front, watch for the session's first frame and say
+    /// [`FromGreeter::Covered`].
+    Starting { session: String, vt: u32 },
     /// The session did not start, or died at once.
     Failed { reason: String, log: Vec<String> },
     /// The work is done.
     Exit,
     /// This user is being logged in without a password. [`Self::Starting`]
     /// or [`Self::Failed`] follows, unless [`FromGreeter::Cancel`] is faster.
-    Autologin { user: String },
+    /// With `splash`, the boot splash is on the screen and may stay there
+    /// until the session draws.
+    Autologin { user: String, splash: bool },
     /// Wants [`FromGreeter::Alive`]. A greeter that hangs also keeps the
     /// keys that switch VTs to itself, so it is not left alone with them.
     Ping,
@@ -132,8 +139,9 @@ pub enum ToWorker {
     Go,
     /// The VT is in the background, or never came to the front: put it
     /// back, close the session and end. Instead of [`Self::OpenSession`]:
-    /// no other session is needed.
-    Release,
+    /// no other session is needed. With `explain`, the session has ended too
+    /// soon, and [`FromWorker::Log`] is wanted.
+    Release { explain: bool },
     /// The login screen does not answer, or does not go: kill it.
     KillGreeter,
 }
@@ -182,7 +190,8 @@ pub enum FromWorker {
     Failed { reason: String },
     /// The desktop, or the login screen, has ended or did not start.
     Ended { how: String },
-    /// After `Ended`, if the session was short: the last lines it wrote.
+    /// After [`ToWorker::Release`], if that wants to know why the session has
+    /// ended: the last lines it wrote.
     Log(Vec<String>),
 }
 
@@ -249,6 +258,8 @@ mod tests {
     #[test]
     fn messages_survive_the_trip() {
         there_and_back(&FromGreeter::FirstFrame);
+        there_and_back(&FromGreeter::Covered);
+        there_and_back(&ToGreeter::Starting { session: "mango".into(), vt: 2 });
         there_and_back(&FromGreeter::Begin {
             attempt: 1,
             user: "älice".into(),

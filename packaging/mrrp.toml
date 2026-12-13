@@ -58,7 +58,7 @@ default = "@last"              # "@last" or a session id such as "mango"
 hide = []
 environment = "login-shell"    # login-shell | profile (/etc/profile and ~/.profile) | clean
 reuse = true                   # logging in again returns to the running session
-start_timeout = 30             # seconds to wait for the session's first frame
+start_timeout = 30             # seconds to wait for the session's first frame, 0 = forever
 
 [autologin]
 # user = "alice"

@@ -33,10 +33,51 @@ pub const ALL: &[&str] = &[
     "suspend",
     "hanging-greeter",
     "crashing-greeter",
+    "crash-late",
+    "no-picture",
+    "plymouth",
+    "plymouth-autologin",
+    "plymouth-failure",
+    "plymouth-text",
+    "plymouth-hanging",
+    "plymouth-early",
+    "stall",
+    "hundred-logins",
 ];
 
-/// For a whole run, with the boot. The scenario's service has its own, shorter limit.
-const LIMIT: Duration = Duration::from_secs(90);
+/// What a scenario needs, if it is not like most.
+struct Needs {
+    /// How long it may take, once it runs.
+    limit: Duration,
+    /// The computer starts with a boot splash, and Mrrp starts with the
+    /// computer, as soon as the scenario says that it is ready to watch.
+    from_boot: bool,
+}
+
+impl Needs {
+    fn of(name: &str) -> Self {
+        let minutes = match name {
+            "stall" | "hundred-logins" => 10,
+            _ => 1,
+        };
+        Self { limit: Duration::from_secs(minutes * 60), from_boot: name.starts_with("plymouth") }
+    }
+
+    /// The addition to the scenario's unit.
+    fn unit(&self) -> String {
+        let mut unit = format!("[Service]\nRuntimeMaxSec={}\n", self.limit.as_secs());
+        if self.from_boot {
+            unit.push_str("Type=notify\nNotifyAccess=all\n[Unit]\nBefore=mrrp.service\n");
+        }
+        unit
+    }
+}
+
+/// For `plymouth-early`: a splash that has nothing to show for a minute.
+const LATE_SPLASH: (&str, &str) = ("plymouth/plymouthd.conf", "[Daemon]\nShowDelay=60\n");
+
+/// For the boot, and for what comes after the scenario.
+const REST: Duration = Duration::from_secs(30);
 
 pub fn run(wanted: &[String]) -> Result<()> {
     let wanted: Vec<&str> = if wanted.is_empty() { ALL.to_vec() } else { wanted.iter().map(String::as_str).collect() };
@@ -58,12 +99,23 @@ pub fn run(wanted: &[String]) -> Result<()> {
 }
 
 fn run_one(name: &str, dir: &Path) -> Result<Duration> {
-    let units = vec![format!("mrrp-scenario@{name}.service")];
-    let mut vm = Vm { screen: Screen::Hidden, terminal: false, gpu: false, units }.prepare(dir)?;
+    let needs = Needs::of(name);
+    let mut units = vec![format!("mrrp-scenario@{name}.service")];
+    let mut arguments = Vec::new();
+    if needs.from_boot {
+        units.push("mrrp.service".to_owned());
+        arguments.extend(["quiet".to_owned(), "splash".to_owned()]);
+    }
+    let mut etc = vec![(format!("systemd/system/mrrp-scenario@{name}.service.d/needs.conf"), needs.unit())];
+    if name == "plymouth-early" {
+        etc.push((LATE_SPLASH.0.to_owned(), LATE_SPLASH.1.to_owned()));
+    }
+    let mut vm = Vm { screen: Screen::Hidden, terminal: false, gpu: false, units, arguments, etc }.prepare(dir)?;
     eprintln!("xtask: booting the VM for {name}");
     let start = Instant::now();
     let mut qemu = vm.qemu.stdin(Stdio::null()).spawn().context("starting qemu-system-x86_64")?;
-    let status = wait(&mut qemu, LIMIT)?;
+    let limit = needs.limit + REST;
+    let status = wait(&mut qemu, limit)?;
     let took = start.elapsed();
 
     let out = dir.join("out");
@@ -72,7 +124,7 @@ fn run_one(name: &str, dir: &Path) -> Result<Duration> {
         eprintln!("  {line}");
     }
     match status {
-        None => bail!("not done after {} s; {}", LIMIT.as_secs(), tail(&dir.join("serial.log"), 20)),
+        None => bail!("not done after {} s; {}", limit.as_secs(), tail(&dir.join("serial.log"), 20)),
         Some(status) if !status.success() => bail!("QEMU failed ({status})"),
         Some(_) => {}
     }

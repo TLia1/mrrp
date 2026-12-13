@@ -14,4 +14,4 @@ ExecStopPost=/usr/bin/sh -c 'echo "$SERVICE_RESULT" > /out/result'
 StandardOutput=append:/out/scenario.log
 StandardError=inherit
 TimeoutStartSec=10
-RuntimeMaxSec=60
+# How long it may run is in xtask/src/scenarios.rs.

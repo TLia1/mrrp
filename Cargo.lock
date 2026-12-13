@@ -2431,8 +2431,10 @@ name = "mrrp-scenarios"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "drm 0.15.0",
  "libc",
  "mrrp-sys",
+ "rustix 1.1.6",
 ]
 
 [[package]]

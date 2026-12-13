@@ -170,9 +170,9 @@ pub enum FromGreeter {
 pub enum ToGreeter {
     Hello { version: u32, remembered: State },   // the first message; last user and sessions
     Conversation { attempt: u32 },               // carries the socket to the worker
-    Starting { session: String },                // accepted: play the farewell
+    Starting { session: String, vt: u32 },       // accepted: play the farewell, then watch that VT
     Failed { reason: String, log: Vec<String> }, // the session died: say why
-    Autologin { user: String },                  // nobody has to type anything; Cancel stops it
+    Autologin { user: String, splash: bool },    // nobody has to type anything; Cancel stops it
     Ping,                                        // every 5 s while a login screen is shown
     Exit,
 }
@@ -190,7 +190,7 @@ pub enum Prompt {
 
 The greeter numbers its attempts. A `Conversation` may still be on its way when the user has already gone back to the name, and the number tells it apart from the next one.
 
-These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered` and `Power` do not exist yet.
+These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Power` does not exist yet.
 
 A session is named by its id, never by a command. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
 
@@ -210,8 +210,9 @@ Property tests feed it events in random order and check what must always hold:
 - The VT in front always has a living owner.
 - The greeter is never told to exit before the session covers the screen and has then survived its settling time.
 - Whatever fails, the next state shows a login screen or a session.
+- The login screen's VT is never without an owner, and the boot splash never outlives the first other picture.
 
-They found two flaws that no one had thought of. The kernel can give a VT's number to a new session before the old one's worker is gone, so "the session on VT 3 has ended" may be about the wrong one. And when a switch back to a running session fails, the VT in front may have lost its session meanwhile, with nobody left to leave it.
+They found three flaws that no one had thought of. The kernel can give a VT's number to a new session before the old one's worker is gone, so "the session on VT 3 has ended" may be about the wrong one. When a switch back to a running session fails, the VT in front may have lost its session meanwhile, with nobody left to leave it. And the log of a session that has crashed may arrive when the next login is already under way, and must not be mistaken for that one's.
 
 ### Login flow
 
@@ -365,7 +366,7 @@ default = "@last"              # "@last" or a session id such as "mango"
 hide = []
 environment = "login-shell"    # login-shell | profile (/etc/profile and ~/.profile) | clean
 reuse = true                   # logging in again returns to the running session
-start_timeout = 30             # seconds to wait for the session's first frame
+start_timeout = 30             # seconds to wait for the session's first frame, 0 = forever
 
 [autologin]
 # user = "alice"
@@ -575,7 +576,7 @@ The child's output goes to the journal under the name `mrrp-session`. `journalct
 1. The session's first process exits. The worker reports the status to the daemon at once.
 2. The kernel has hung up the terminal, so every call on the old descriptor fails with `EIO`. The worker opens `/dev/ttyN` again and puts it back into `KD_GRAPHICS` and `VT_PROCESS`.
 3. It stays alive to answer the kernel when the daemon switches away.
-4. Once the VT is in the background, it sets `KD_TEXT` and `VT_AUTO`, closes the PAM session, and exits. After a short session it also sends the last lines of the log, just before it exits.
+4. Once the VT is in the background, it sets `KD_TEXT` and `VT_AUTO`, closes the PAM session, and exits. If the daemon has asked for them, it sends the last lines of the log just before it exits. The daemon does so after a session that did not work, which only it can tell: what counts is how long there was something to see.
 
 logind also resets the VT when the session ends, at nearly the same moment. Whoever comes last wins, and a switch requested in between can be lost. The daemon simply asks again, as the next section describes.
 
@@ -614,13 +615,15 @@ sequenceDiagram
     W->>S: start the compositor
     S->>K: first frame
     G->>D: Covered
-    Note over D: the session has lived for 3 s
+    Note over D: the session has been seen for 3 s
     D->>G: Exit
 ```
 
 Opening the PAM session takes over 130 ms anyway, so the theme's farewell animation costs nothing if it is short.
 
-The greeter knows that it has been covered because it keeps asking the kernel which framebuffer each display shows (`DRM_IOCTL_MODE_GETCRTC`). Reading that needs no special rights, even after the VT switch. It does so every 2 ms, only in this phase.
+The greeter knows that it has been covered because it keeps asking the kernel which framebuffer each display shows (`DRM_IOCTL_MODE_GETCRTC`). Reading that needs no special rights, even after the VT switch. It does so every 2 ms, only in this phase, and less often the longer it takes.
+
+A framebuffer is the session's if the session's VT is in front and it was not there before. The greeter's own do not count, nor what it has seen while another VT was in front: the boot splash, a console, another user's desktop. The VT is looked up before and after the framebuffers, because the greeter may be stopped in between. Without a monitor there is nothing to see, and the session counts as covered once its VT is in front.
 
 ### Rules
 
@@ -636,6 +639,8 @@ Every rule below comes from a failure seen in the VM, unless it says otherwise.
 8. **After the switch, KMS errors are normal.** `page_flip` fails with `EACCES` once logind has taken the display away. The greeter treats that as "paused".
 9. **The greeter reports, the daemon decides.** A compositor can draw one frame and crash, so being covered is not yet success.
 10. **End the boot splash on every path.** A Plymouth that was left running painted the empty console over the desktop's last frame, for 250 ms, each time VT 1 came to the front.
+11. **Judge the session by what can be seen.** The settling time starts at `Covered`, not when the session does. A compositor that takes 4 s to draw and crashes after one more has not worked.
+12. **Only a greeter that is awake may take somebody away from a session.** If one hangs, its silence does not mean that the session has drawn nothing. At the end of `start_timeout` the daemon therefore pings it, and goes back only after an answer.
 
 ```rust
 /// Switches to a VT, asking again for as long as the kernel has not done it.
@@ -665,21 +670,27 @@ pub fn switch_to(console: &Vt, target: u32, limit: Duration) -> Result<(), Switc
 | User switch: key press to login screen | The desktop's last frame | 155 to 177 ms |
 | Back to the running session | Login screen | 47 ms |
 
+M4 was measured over 300 logins in three runs of `hundred-logins` *(VM)*. None had a gap. From Enter to Mango's first frame it took 369 to 682 ms, in each run half of them within 422 to 435 ms. At each logout, the screen was black for 59 to 156 ms, half of them within 82 ms.
+
 In the same VM, SDDM with `DisplayServer=x11-user` showed nothing for 13 ms and then the text console for 400 ms at each login. With `x11` it had no gap either.
 
 ### When something goes wrong
 
 | What happens | What Mrrp does |
 | --- | --- |
-| The session exits before it has lived 3 s on screen | Switches back, shows the exit status and the last five lines of its log, and offers to start it with a clean environment |
+| The session exits before it has been on screen for 3 s | Switches back, shows the exit status and the last five lines of its log, and offers to start it with a clean environment |
 | The session draws nothing for `start_timeout` seconds | Switches back and says so. The session keeps running, and logging in again returns to it |
+| The greeter hangs while it watches for the first frame | Kills it after 10 s without an answer. The session counts as one that works |
 | The VT does not change within 3 s | Stays on the login screen with a message, closes the new session, and logs the state of both VTs |
-| The greeter crashes during the handoff | Carries on: the switch does not depend on it |
+| The greeter crashes during the handoff | Carries on: the switch does not depend on it. Nobody can tell any more whether the session draws, so all that counts is that it runs for 3 s |
 | A theme's farewell animation never ends | Switches after 400 ms regardless |
+| The boot splash does not let go within 2 s | Kills it: nobody else can draw while it has the display |
 
 ### Logging out and switching users
 
 While no greeter runs, the daemon itself owns VT 1, in graphics mode. It is told within 0.3 ms when someone switches there, starts a greeter, and the old desktop's last frame stays until the login screen is drawn. Logging in as a user who is already there just switches back.
+
+Until M6 starts the greeter on demand, such moments are short: before the first one, and between one and the next. When the daemon ends without a greeter, it gives VT 1 back as a text console, so that a text login can be seen there.
 
 On logout the compositor closes the display, so the kernel shows its own empty buffer until the greeter draws. VT 2 is still in graphics mode, so this is black rather than text.
 
@@ -687,14 +698,22 @@ logind never starts a getty on VT 1, so Ctrl+Alt+F1 can always mean "login scree
 
 ### From the boot splash
 
-1. `plymouth --ping`: is a splash running?
-2. `plymouth deactivate` (21 ms): Plymouth lets go of the display but leaves its picture.
+1. `plymouth deactivate` (21 ms): Plymouth lets go of the display but leaves its picture. It fails at once if there is no splash.
+2. The daemon takes VT 1, in graphics mode.
 3. The greeter starts and draws its first frame.
 4. `plymouth quit --retain-splash`.
 
-With autologin there is no login screen to draw. The greeter program still runs, without a theme, only to watch for the session's first frame. Step 4 follows when it reports `Covered`, or when the session fails. This path has not been tried yet.
+With autologin there is no login screen to draw. The greeter program still runs, but only to watch: it draws nothing, says goodbye as soon as it has the graphics cards, and reports the session's first frame. Step 4 follows then. Esc still stops the login, and Ctrl+Alt+F-keys work. If the login fails, or if no session has started after 5 s, the greeter draws after all and takes the place of the splash.
 
-The unit has `Conflicts=plymouth-quit.service`, otherwise systemd would end the splash first. This is GDM's method. The splash stayed until the login screen's first frame, with no gap *(VM)*.
+The text greeter needs the console, so it starts after a plain `plymouth quit`. The same happens when the service stops while the splash is there. A splash that does not answer within 2 s is killed.
+
+The unit has `Conflicts=plymouth-quit.service`, otherwise systemd would end the splash first. This is GDM's method. What was on screen *(VM)*, in milliseconds since systemd could start `mrrpd`:
+
+| Boot | The splash | Then |
+| --- | --- | --- |
+| To the login screen | Until 145 to 160 ms | The login screen |
+| Autologin | Until 605 to 654 ms, the last 400 to 425 of them on the session's VT | Mango |
+| Autologin of a user who does not exist | Until 148 to 168 ms | The login screen, which says so |
 
 ### Why logins can go black
 
@@ -1389,7 +1408,7 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 
 ### The test VM
 
-The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and a whole test run 6 to 25 s. `tests/vm/README.md` says how to log in and how to add a scenario.
+The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and most scenarios 5 to 25 s with the boot. `stall` takes 4 minutes, `hundred-logins` 3, and all of them together 11. `tests/vm/README.md` says how to log in and how to add a scenario.
 
 This is what `cargo xtask test lost-switch` starts, in `target/vm/test/lost-switch`:
 
@@ -1441,7 +1460,7 @@ The package is called `mrrp` and installs:
 
 `mrrp-preview` is a separate package, because it needs a desktop's libraries. On Arch, the dependencies are `pam`, `systemd`, `seatd` (for libseat), `libinput`, `libxkbcommon` and `fontconfig`.
 
-This unit was tested in the VM with the prototype daemon. `packaging/mrrp.service` grows towards it: what concerns Plymouth comes with M4, and the descriptor store with M6.
+This unit was tested in the VM with the prototype daemon. `packaging/mrrp.service` grows towards it: the descriptor store comes with M6.
 
 ```ini
 [Unit]
@@ -1498,7 +1517,9 @@ Decisions are tested as pure functions in milliseconds, pictures as images, and 
 
 ### Seeing a gap
 
-A gap of 10 ms is visible to the eye and invisible to a screenshot. The scenarios therefore run a small monitor in the VM. Every 0.4 ms it asks the kernel which framebuffer is on screen and which VT is active, and it logs each change. A scenario fails if a sample shows no framebuffer, or the console's, where a picture was expected.
+A gap of 10 ms is visible to the eye and invisible to a screenshot. The scenarios therefore run a small monitor in the VM. Every 0.4 ms it asks the kernel which framebuffer is on screen and which VT is active, and it logs each change. A scenario fails if a sample shows no framebuffer, or the console's, where a picture was expected. `/sys/kernel/debug/dri/0/framebuffer` says which program has made a framebuffer.
+
+The monitor runs as a real-time thread. If it has not looked for 10 ms all the same, the scenario fails too, because a gap may have gone unnoticed. It cannot see what a program has painted into its framebuffer: a black picture by Mango counts as a picture.
 
 The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DROP_MASTER`). The first process to open it becomes master, and the greeter could not draw.
 
@@ -1527,10 +1548,13 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `suspend` | The VM sleeps, and the greeter notices and goes on. Only once per boot: QEMU's PC does not sleep a second time |
 | `hanging-greeter`, `crashing-greeter` | The text greeter takes over and lets the user in |
 | `broken-theme`, `frozen-theme`, `no-fonts` | A usable login screen within 10 s |
-| `plymouth` | No gap between the splash and the login screen |
+| `no-picture` | A session that draws nothing for `start_timeout` is left, goes on, and is there again after the next login |
+| `plymouth`, `plymouth-autologin`, `plymouth-failure` | No gap between the splash and the login screen, the desktop, or the message that autologin has failed, and the splash is gone |
+| `plymouth-text`, `plymouth-hanging`, `plymouth-early` | The text greeter can be read, a splash that hangs keeps nobody out, and one that has not shown anything yet never does |
 | `stall` | Each process in turn is stopped for 2 s at each step of the handoff; every run ends on a login screen or in a session |
+| `hundred-logins` | 100 logins and logouts, and never a gap on the way to the desktop |
 
-`stall` is the test that would have found SDDM's black screen.
+`stall` is the test that would have found SDDM's black screen. At the end of a session it stops the worker just before the daemon asks for the switch, makes sure that the switch waits, and expects the login screen 2 s later.
 
 ### Real hardware
 
@@ -1710,6 +1734,10 @@ The part that makes Mrrp feel different. Read [The handoff](#the-handoff) again 
 - At logout, logind resets the VT at the same moment as the worker. The first switch request is sometimes lost, which is normal and covered by the repeat.
 - Reap exited children immediately. A zombie that owned a VT blocks every switch.
 - If the console shows up where the desktop's last frame should be, look for a `plymouthd` that is still running.
+- A framebuffer that the greeter does not know may be the boot splash's and not the session's. The greeter has to look at what is on screen before the VT is switched.
+- `plymouth deactivate` never returns if `plymouthd` hangs. The daemon must not wait for it without a limit.
+- Whoever follows the journal hears of a line up to 250 ms late, because journald wakes its readers no more often than that. `stall` first stopped every process too late and passed without testing much. It now gets each line at once, through `ForwardToSyslog=yes`.
+- A program that stops another one in a test may find the wrong one: between `fork` and `exec`, a child has its parent's name.
 
 ### M5 · Themes
 
@@ -1833,6 +1861,8 @@ sudo sh -c 'here=$(fgconsole); for i in $(seq 50); do chvt 8; sleep 1; chvt "$he
 sudo sh -c 'chvt 8; sleep 2; for i in $(seq 20); do rtcwake --mode no --seconds 15 && systemctl suspend; sleep 20; done'
 ```
 
+The gate of M4 asks for a film of a login: from Enter to the desktop, with a phone that takes 240 frames per second, once with the panel alone and once with an HDMI monitor. The login screen's last picture has to stay until the desktop is there. `journalctl` says how long that took ("has drawn its first frame after").
+
 ### Making it the default
 
 ```bash
@@ -1860,7 +1890,7 @@ Try step 3 once before you need it.
 
 ## Risks
 
-The largest risk is that everything about displays has only been tried in a VM. M3 and M4 have their gates on the laptop for that reason, and M3's is still open.
+The largest risk is that everything about displays has only been tried in a VM. M3 and M4 have their gates on the laptop for that reason, and both are still open: for M4, that is the film of a login.
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |

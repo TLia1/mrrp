@@ -3,13 +3,14 @@
 
 use std::fs;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use mrrp_sys::vt::{Vt, switch_to};
 
 use crate::inside;
 use crate::keyboard::{ALT, CTRL, E, F1, F3, M, SUPER};
+use crate::picture::{DESKTOP, GREETER, Monitor};
 use crate::seat::{
     LOGIN_VT, PASSWORD, PATIENCE, Seat, Session, USER, asks_for_name, configure_desktop, failed_attempts,
     no_user_session, processes, run, wait_for, wait_for_some, wait_longer,
@@ -21,7 +22,7 @@ const PROGRAM: &str = "/share/bin/mrrp-greeter";
 const FIRST_FRAME_LIMIT: u64 = 400;
 
 /// How long a person takes to do something about what they see.
-const REACTION: Duration = Duration::from_millis(400);
+pub const REACTION: Duration = Duration::from_millis(400);
 
 /// The daemon notices within this that a greeter hangs: it asks every 5 s,
 /// and waits 10 s for the answer.
@@ -46,7 +47,7 @@ pub fn login() -> Result<()> {
     let session = log_in(&seat)?;
     println!("ok: the login screen still takes one after a session that was too short");
 
-    wait_for("the login screen is replaced", || Ok(greeters()?.len() == 1 && greeter()? != first))?;
+    wait_for("the login screen is replaced", || is_replaced(first))?;
     ensure!(seat.active.get()? == session.vt()?, "the new login screen came to the front");
     log_out(&seat)?;
     wait_for("the new login screen is ready", || Ok(ready_lines()? == 2))?;
@@ -55,7 +56,7 @@ pub fn login() -> Result<()> {
     Ok(())
 }
 
-fn log_in(seat: &Seat) -> Result<Session> {
+pub fn log_in(seat: &Seat) -> Result<Session> {
     // The greeter opens the keyboard when its VT is in front. Nobody types
     // that soon.
     std::thread::sleep(REACTION);
@@ -63,11 +64,33 @@ fn log_in(seat: &Seat) -> Result<Session> {
     seat.desktop()
 }
 
-fn log_out(seat: &Seat) -> Result<()> {
+pub fn log_out(seat: &Seat) -> Result<()> {
     seat.keyboard.press(&[SUPER, M])?;
     wait_for("the session is over", no_user_session)?;
     seat.wait_for_front(LOGIN_VT)?;
     fs::remove_file(inside::REPORT)?;
+    Ok(())
+}
+
+/// Types the password, and waits for nothing but the desktop's first picture.
+/// Returns when Enter was pressed.
+pub fn log_in_and_watch(seat: &Seat, monitor: &Monitor) -> Result<Instant> {
+    std::thread::sleep(REACTION);
+    let start = seat.keyboard.type_text(&format!("{PASSWORD}\n"))?;
+    monitor.wait_for(DESKTOP)?;
+    Ok(start)
+}
+
+/// Leaves the desktop, and waits until the login screen can be seen. One
+/// that has just drawn its first picture may not listen to the keyboard yet.
+pub fn log_out_and_watch(seat: &Seat, monitor: &Monitor) -> Result<()> {
+    let deadline = Instant::now() + PATIENCE;
+    while seat.active.get()? != LOGIN_VT {
+        ensure!(Instant::now() < deadline, "the desktop does not end");
+        seat.keyboard.press(&[SUPER, M])?;
+        seat.active.wait_for(LOGIN_VT, Instant::now() + REACTION)?;
+    }
+    monitor.wait_for(GREETER)?;
     Ok(())
 }
 
@@ -209,24 +232,35 @@ pub fn crashing() -> Result<()> {
 }
 
 /// Starts Mrrp with its graphical greeter, and waits until that is ready.
-fn start() -> Result<Seat> {
+pub fn start() -> Result<Seat> {
     let seat = Seat::without_mrrp()?;
     run("systemctl", &["unset-environment", "MRRP_OPTIONS"])?;
     run("systemctl", &["start", "mrrp.service"])?;
-    wait_for("the login screen is ready", || Ok(ready_lines()? > 0))?;
+    ready()?;
     ensure!(seat.active.get()? == LOGIN_VT, "the login screen is not in front");
     Ok(seat)
 }
 
-fn greeters() -> Result<Vec<u32>> {
+/// Waits until the first login screen can be used.
+pub fn ready() -> Result<()> {
+    wait_for("the login screen is ready", || Ok(ready_lines()? > 0))?;
+    Ok(())
+}
+
+pub fn greeters() -> Result<Vec<u32>> {
     processes(&[PROGRAM])
 }
 
-fn greeter() -> Result<u32> {
+pub fn greeter() -> Result<u32> {
     match greeters()?[..] {
         [greeter] => Ok(greeter),
         ref others => bail!("not one graphical greeter, but these: {others:?}"),
     }
+}
+
+/// Whether there is another one now. In between there is none.
+pub fn is_replaced(greeter: u32) -> Result<bool> {
+    Ok(matches!(greeters()?[..], [now] if now != greeter))
 }
 
 /// What the graphical greeters have written.
@@ -234,7 +268,7 @@ fn journal() -> Result<String> {
     run("journalctl", &["--boot", "--output=cat", "--identifier=mrrp-greeter"])
 }
 
-fn count(text: &str) -> Result<usize> {
+pub fn count(text: &str) -> Result<usize> {
     Ok(journal()?.matches(text).count())
 }
 

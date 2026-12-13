@@ -26,8 +26,8 @@ The VM has only been tried on Arch, and `etc/pam.d` is Arch's. Another distribut
 
 ## Adding a scenario
 
-1. Write it in `scenarios/src/` and add its name in `scenarios/src/main.rs`. It runs as root, and fails by returning an error. `seat.rs` starts Mrrp, types on a virtual keyboard, reads what the login screen shows and asks logind about sessions. Most scenarios use the text login screen, because they can read it. Those in `graphical.rs` use the graphical one and go by the journal.
-2. Add the name to `ALL` in `xtask/src/scenarios.rs`.
+1. Write it in `scenarios/src/` and add its name in `scenarios/src/main.rs`. It runs as root, and fails by returning an error. `seat.rs` starts Mrrp, types on a virtual keyboard, reads what the login screen shows and asks logind about sessions. Most scenarios use the text login screen, because they can read it. Others use the graphical one with the help of `graphical.rs`, and go by the journal. `picture.rs` watches the screen and knows if there was a moment without a picture.
+2. Add the name to `ALL` in `xtask/src/scenarios.rs`. A scenario has one minute. `Needs` in the same file is for those that take longer, and for those that have Mrrp start with the computer, after a boot splash.
 3. Try it with `cargo xtask test NAME`, or by hand in `cargo xtask vm --shell` with `mrrp-scenarios NAME`.
 
 The `shells` scenario needs the shells it is about: it says which of bash, zsh, fish and tcsh this computer does not have.

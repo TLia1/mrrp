@@ -8,6 +8,7 @@
 
 mod app;
 mod cards;
+mod cover;
 mod cursor;
 mod display;
 mod input;

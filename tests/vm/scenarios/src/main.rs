@@ -9,8 +9,10 @@ mod autologin;
 mod broken_config;
 mod broken_service;
 mod choose_session;
+mod crash_late;
 mod exit_at_once;
 mod graphical;
+mod hundred_logins;
 mod inside;
 #[allow(unsafe_code)]
 mod keyboard;
@@ -18,9 +20,13 @@ mod log_in_again;
 mod login;
 mod logout;
 mod lost_switch;
+mod no_picture;
+mod picture;
+mod plymouth;
 mod root;
 mod seat;
 mod shells;
+mod stall;
 mod wrong_password;
 
 use std::process::ExitCode;
@@ -65,6 +71,16 @@ fn run(name: &str) -> Result<()> {
         "suspend" => graphical::suspend(),
         "hanging-greeter" => graphical::hanging(),
         "crashing-greeter" => graphical::crashing(),
+        "crash-late" => crash_late::run(),
+        "no-picture" => no_picture::run(),
+        "plymouth" => plymouth::login_screen(),
+        "plymouth-autologin" => plymouth::autologin(),
+        "plymouth-failure" => plymouth::failure(),
+        "plymouth-text" => plymouth::text(),
+        "plymouth-hanging" => plymouth::hanging(),
+        "plymouth-early" => plymouth::early(),
+        "stall" => stall::run(),
+        "hundred-logins" => hundred_logins::run(),
         // What the desktop starts in those that have one.
         inside::NAME => inside::run(),
         _ => bail!("no scenario is called {name:?}"),

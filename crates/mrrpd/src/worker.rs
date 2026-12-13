@@ -14,7 +14,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mrrp_core::config::{Config, Environment};
 use mrrp_core::message::{Answer, FromWorker, GreeterKind, Job, Login, Prompt, Running, ToWorker, VERSION};
-use mrrp_core::seat::SETTLING;
 use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session, SessionId};
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::pam::{self, Account, Question, Transaction};
@@ -23,8 +22,10 @@ use mrrp_sys::process::{self, Ending, Setup};
 use mrrp_sys::signals::{self, Signals};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::user::User;
-use mrrp_sys::vt::{Display, Switching, Vt};
+use mrrp_sys::vt::Vt;
 use mrrp_sys::{During, log};
+
+use crate::ownership;
 
 /// The PAM services, each a file in `/etc/pam.d`.
 const LOGIN_RULES: &str = "mrrp";
@@ -70,7 +71,7 @@ pub fn run() -> io::Result<()> {
     if version != VERSION {
         return Err(io::Error::other(format!("the daemon speaks version {version}, this is version {VERSION}")));
     }
-    let mut worker = Worker::new(daemon, signals, release, acquire)?;
+    let mut worker = Worker::new(daemon, signals)?;
     match (job, socket.map(Socket::from)) {
         (Job::Login(login), Some(socket)) => worker.login(&login, Some(socket.into())),
         (Job::Autologin(login), None) => worker.login(&login, None),
@@ -93,10 +94,8 @@ enum Wake {
 struct Worker {
     daemon: Channel<FromWorker, ToWorker>,
     daemon_gone: bool,
+    /// Also the kernel's questions about this process's VT.
     signals: Signals,
-    /// The kernel's questions about this process's VT.
-    release: c_int,
-    acquire: c_int,
     poller: Poller,
 }
 
@@ -108,16 +107,11 @@ const SIGNALS: u64 = 1;
 type Greeter = Rc<RefCell<Channel<Prompt, Answer>>>;
 
 impl Worker {
-    fn new(
-        daemon: Channel<FromWorker, ToWorker>,
-        signals: Signals,
-        release: c_int,
-        acquire: c_int,
-    ) -> io::Result<Self> {
+    fn new(daemon: Channel<FromWorker, ToWorker>, signals: Signals) -> io::Result<Self> {
         let poller = Poller::new()?;
         poller.add(&daemon, Interest::Read, DAEMON)?;
         poller.add(&signals, Interest::Read, SIGNALS)?;
-        Ok(Self { daemon, daemon_gone: false, signals, release, acquire, poller })
+        Ok(Self { daemon, daemon_gone: false, signals, poller })
     }
 
     /// Runs a user's login, from the first question to the logout. Without a
@@ -151,17 +145,17 @@ impl Worker {
         let vt = loop {
             match self.wait(None)? {
                 Wake::Daemon(ToWorker::OpenSession { vt }) => break vt,
-                Wake::Daemon(ToWorker::Release) | Wake::DaemonGone => return Ok(()),
+                Wake::Daemon(ToWorker::Release { .. }) | Wake::DaemonGone => return Ok(()),
                 _ => {}
             }
         };
-        let vt = match self.prepare_vt(vt) {
+        let vt = match prepare_vt(vt) {
             Ok(vt) => vt,
             Err(e) => return self.fail(format!("preparing VT {vt}: {e}")),
         };
         let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: Some(session.id.name()) };
         if let Err(e) = open_session(&mut pam, &user, &seat) {
-            put_back(&vt);
+            ownership::give_back(&vt);
             return self.fail(e);
         }
         self.tell(&FromWorker::SessionOpen);
@@ -171,7 +165,7 @@ impl Worker {
             return Ok(());
         }
 
-        let started = (Instant::now(), SystemTime::now());
+        let started = SystemTime::now();
         let how = match start_session(&session, login, &user, &mut pam, &vt) {
             Ok(mut child) => {
                 log!("{} runs as process {} on VT {}", session.id, child.id(), vt.number());
@@ -183,13 +177,12 @@ impl Worker {
         log!("the session has ended: {how}");
         // First of all, so that the daemon can bring the login screen back.
         self.tell(&FromWorker::Ended { how });
-        let short = started.0.elapsed() < SETTLING;
-        let vt = self.hold_vt(vt.number())?;
-        self.wait_for_release(&vt)?;
+        let vt = hold_vt(vt.number())?;
+        let explain = self.wait_for_release(&vt)?;
         self.close(pam, &vt);
         // Last: it takes longer than anyone should wait for the login screen.
-        if short {
-            self.tell(&FromWorker::Log(last_lines(user.uid, started.1)));
+        if explain {
+            self.tell(&FromWorker::Log(last_lines(user.uid, started)));
         }
         Ok(())
     }
@@ -284,39 +277,14 @@ impl Worker {
         }
     }
 
-    /// Takes a VT for a graphical session. Nothing is ever drawn on it as
-    /// text, and the kernel asks this process before switching away.
-    fn prepare_vt(&self, number: u32) -> io::Result<Vt> {
-        let vt = Vt::open(number)?;
-        vt.blank()?;
-        self.own(&vt)?;
-        Ok(vt)
-    }
-
-    fn own(&self, vt: &Vt) -> io::Result<()> {
-        log!("VT {}: graphics mode, owned by the worker", vt.number());
-        vt.set_display(Display::Graphics)?;
-        vt.set_switching(Switching::Process { release: self.release, acquire: self.acquire })
-    }
-
-    /// Takes the VT back after its session has ended, until it is in the
-    /// background. The kernel has hung up every descriptor of it.
-    fn hold_vt(&self, number: u32) -> io::Result<Vt> {
-        let vt = Vt::open(number)?;
-        if let Err(e) = self.own(&vt) {
-            log!("taking VT {number} back: {e}");
-        }
-        Ok(vt)
-    }
-
     /// Waits until the VT is in front. False if that will not happen.
     fn wait_for_go(&mut self, vt: &Vt) -> io::Result<bool> {
         loop {
             match self.wait(None)? {
                 Wake::Daemon(ToWorker::Go) => return Ok(true),
-                Wake::Daemon(ToWorker::Release) | Wake::DaemonGone => return Ok(false),
+                Wake::Daemon(ToWorker::Release { .. }) | Wake::DaemonGone => return Ok(false),
                 Wake::Signal(signals::TERMINATE | signals::HANG_UP) => return Ok(false),
-                Wake::Signal(signal) => self.answer_kernel(vt, signal),
+                Wake::Signal(signal) => ownership::answer(vt, signal),
                 _ => {}
             }
         }
@@ -336,7 +304,7 @@ impl Worker {
                 Wake::Daemon(ToWorker::KillGreeter) => child.kill()?,
                 Wake::Signal(signal) => {
                     if let Some(vt) = vt {
-                        self.answer_kernel(vt, signal);
+                        ownership::answer(vt, signal);
                     }
                 }
                 _ => {}
@@ -345,41 +313,29 @@ impl Worker {
     }
 
     /// Answers for the VT of an ended session until it is in the background.
-    fn wait_for_release(&mut self, vt: &Vt) -> io::Result<()> {
+    /// Returns whether somebody wants to know why it has ended.
+    fn wait_for_release(&mut self, vt: &Vt) -> io::Result<bool> {
         while !self.daemon_gone {
             match self.wait(Some(Instant::now() + LOOK_AGAIN))? {
-                Wake::Daemon(ToWorker::Release) | Wake::Signal(signals::TERMINATE | signals::HANG_UP) => return Ok(()),
-                Wake::Signal(signal) => self.answer_kernel(vt, signal),
+                Wake::Daemon(ToWorker::Release { explain }) => return Ok(explain),
+                Wake::Signal(signals::TERMINATE | signals::HANG_UP) => return Ok(false),
+                Wake::Signal(signal) => ownership::answer(vt, signal),
                 // logind resets the VT at the same time. If the two take
                 // turns, it can end up in graphics mode without an owner,
                 // and the kernel would refuse every switch away from it.
-                Wake::Time if is_stuck(vt) => {
+                Wake::Time if ownership::is_stuck(vt) => {
                     log!("VT {} was left without an owner", vt.number());
-                    let _ = self.own(vt);
+                    let _ = ownership::take(vt);
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(false)
     }
 
-    /// Lets the kernel switch whenever it asks.
-    fn answer_kernel(&self, vt: &Vt, signal: c_int) {
-        let result = if signal == self.release {
-            vt.allow_switch()
-        } else if signal == self.acquire {
-            vt.acknowledge()
-        } else {
-            return;
-        };
-        // It may have changed its mind, or logind may own the VT by now.
-        if let Err(e) = result {
-            log!("VT {}: answering the kernel: {e}", vt.number());
-        }
-    }
-
+    /// Only in the background, see [`ownership::give_back`].
     fn close(&self, mut pam: Transaction, vt: &Vt) {
-        put_back(vt);
+        ownership::give_back(vt);
         if let Err(e) = pam.close_session() {
             log!("closing the session: {e}");
         }
@@ -605,34 +561,35 @@ fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, se
     command.env_clear().envs(variables);
 }
 
-/// Takes a VT for a login screen. It may come from one that crashed, in any
-/// state. The graphical one finds nothing on it that could flash up, and
-/// logind puts it into graphics mode.
-fn prepare_greeter_vt(number: u32, kind: GreeterKind) -> io::Result<Vt> {
+/// Takes a VT for a graphical session. Nothing is ever drawn on it as text,
+/// and the kernel asks this process before switching away.
+fn prepare_vt(number: u32) -> io::Result<Vt> {
     let vt = Vt::open(number)?;
-    log!("VT {number}: text mode, the kernel switches");
-    vt.set_display(Display::Text)?;
-    vt.set_switching(Switching::Auto)?;
-    match kind {
-        GreeterKind::Graphical => vt.blank()?,
-        GreeterKind::Text => vt.reset_text()?,
+    vt.blank()?;
+    ownership::take(&vt)?;
+    Ok(vt)
+}
+
+/// Takes the VT back after its session has ended, until it is in the
+/// background. The kernel has hung up every descriptor of it.
+fn hold_vt(number: u32) -> io::Result<Vt> {
+    let vt = Vt::open(number)?;
+    if let Err(e) = ownership::take(&vt) {
+        log!("taking VT {number} back: {e}");
     }
     Ok(vt)
 }
 
-/// Leaves a VT as a text login would want to find it. Only in the
-/// background: in front, the console would flash up.
-fn put_back(vt: &Vt) {
-    log!("VT {}: text mode, the kernel switches", vt.number());
-    let result = vt.reset_text().and(vt.set_display(Display::Text)).and(vt.set_switching(Switching::Auto));
-    if let Err(e) = result {
-        log!("putting VT {} back: {e}", vt.number());
+/// Makes the login screen's VT ready for it. The daemon owns it until
+/// logind does, for the graphical one, or until the kernel does here.
+fn prepare_greeter_vt(number: u32, kind: GreeterKind) -> io::Result<Vt> {
+    let vt = Vt::open(number)?;
+    match kind {
+        // Nothing on it that could flash up.
+        GreeterKind::Graphical => vt.blank()?,
+        GreeterKind::Text => ownership::give_back(&vt),
     }
-}
-
-/// Graphics mode without an owner: the kernel ignores every switch.
-fn is_stuck(vt: &Vt) -> bool {
-    matches!((vt.display(), vt.switches_by_itself()), (Ok(Display::Graphics), Ok(true)))
+    Ok(vt)
 }
 
 /// What the session has written to the journal, to show why it ended.

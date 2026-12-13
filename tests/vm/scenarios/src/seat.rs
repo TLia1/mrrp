@@ -42,6 +42,11 @@ impl Seat {
     /// from the console.
     pub fn without_mrrp() -> Result<Self> {
         run("systemctl", &["set-environment", "MRRP_OPTIONS=--text"])?;
+        Self::new()
+    }
+
+    /// Mrrp shows what it always does.
+    pub fn new() -> Result<Self> {
         Ok(Self { keyboard: Keyboard::new()?, active: ActiveVt::open()? })
     }
 
@@ -112,6 +117,17 @@ impl FakeDesktop {
         run("mount", &["--bind", path, DESKTOP])?;
         Ok(Self)
     }
+}
+
+/// The real Mango, for a script that stands in for it. Its process has the
+/// same name.
+pub const REAL_DESKTOP: &str = "/run/real/mango";
+
+/// Puts it there. To be called while nothing stands in for it.
+pub fn keep_real_desktop() -> Result<()> {
+    fs::create_dir_all("/run/real")?;
+    fs::copy(DESKTOP, REAL_DESKTOP)?;
+    Ok(())
 }
 
 impl Drop for FakeDesktop {

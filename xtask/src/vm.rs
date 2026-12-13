@@ -39,6 +39,10 @@ pub struct Vm {
     pub gpu: bool,
     /// The units to start besides what a normal boot starts.
     pub units: Vec<String>,
+    /// What else to tell the kernel, and whoever reads its command line.
+    pub arguments: Vec<String>,
+    /// Files to add to the VM's `/etc`: where, and what is in them.
+    pub etc: Vec<(String, String)>,
 }
 
 /// A VM ready to start. The folder is locked for as long as this lives.
@@ -61,7 +65,7 @@ pub fn run(args: &VmArgs) -> Result<()> {
         units.push("mrrp-vm-shell.service".to_owned());
     }
     let screen = if window { Screen::Window } else { Screen::Hidden };
-    let vm = Vm { screen, terminal: args.shell, gpu: args.gpu, units };
+    let vm = Vm { screen, terminal: args.shell, gpu: args.gpu, units, arguments: Vec::new(), etc: Vec::new() };
     let dir = target_dir().join("vm");
     let mut vm = vm.prepare(&dir)?;
     if args.shell {
@@ -94,6 +98,11 @@ impl Vm {
         }
         let _ = fs::remove_file(dir.join("serial.log"));
         lay_out_share(&dir.join("share"))?;
+        for (path, text) in &self.etc {
+            let path = dir.join("share/etc").join(path);
+            fs::create_dir_all(path.parent().expect("a file in /etc"))?;
+            fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        }
 
         let kernel = Kernel::find()?;
         let initrd = initramfs(&build_init()?, &kernel.modules()?)?;
@@ -150,6 +159,9 @@ impl Vm {
             .to_owned();
         for unit in &self.units {
             line.push_str(&format!(" systemd.wants={unit}"));
+        }
+        for argument in &self.arguments {
+            line.push_str(&format!(" {argument}"));
         }
         if self.terminal {
             // A serial port does not know the size of the terminal behind it.

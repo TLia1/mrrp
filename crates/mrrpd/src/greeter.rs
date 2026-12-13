@@ -357,7 +357,7 @@ impl Greeter {
                     self.worker = Some(worker);
                 }
             }
-            ToGreeter::Starting { session } => {
+            ToGreeter::Starting { session, .. } => {
                 self.hang_up()?;
                 self.dialogue.wait();
                 self.dialogue.stage = Stage::Leaving;
@@ -367,7 +367,7 @@ impl Greeter {
                 self.screen.line(&line)?;
                 self.daemon.send(&FromGreeter::FarewellShown)?;
             }
-            ToGreeter::Autologin { user } => {
+            ToGreeter::Autologin { user, .. } => {
                 self.hang_up()?;
                 self.dialogue.wait();
                 self.screen.line(&format!("Logging {user} in, Esc stops it..."))?;

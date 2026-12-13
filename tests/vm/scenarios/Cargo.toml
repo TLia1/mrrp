@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+drm.workspace = true
 libc.workspace = true
 mrrp-sys.workspace = true
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

@@ -56,8 +56,8 @@ enum Stage {
     Checking,
     /// Somebody is logged in without a password, unless that is stopped.
     Autologin,
-    /// Accepted: nothing more to type.
-    Leaving,
+    /// Accepted: nothing more to type. The session is on its way to this VT.
+    Leaving(u32),
 }
 
 /// The conversation of one login screen.
@@ -138,6 +138,16 @@ impl Login {
         matches!(self.stage, Stage::Name | Stage::Begun | Stage::Asked)
     }
 
+    /// The VT of the session that is starting.
+    pub fn destination(&self) -> Option<u32> {
+        if let Stage::Leaving(vt) = self.stage { Some(vt) } else { None }
+    }
+
+    /// Whether all goes on without anybody's help, as far as is known.
+    pub fn needs_nobody(&self) -> bool {
+        matches!(self.stage, Stage::Autologin | Stage::Leaving(_))
+    }
+
     // What the person does
 
     pub fn request(&mut self, request: Request) {
@@ -211,7 +221,7 @@ impl Login {
             return self.fail("That is too long.".to_owned());
         }
         match self.stage {
-            Stage::Idle | Stage::Autologin | Stage::Leaving => {}
+            Stage::Idle | Stage::Autologin | Stage::Leaving(_) => {}
             Stage::Name => {
                 let name = answer.trim();
                 if !name.is_empty() {
@@ -242,7 +252,7 @@ impl Login {
 
     /// Back to the beginning. It may be someone else's turn.
     fn cancel(&mut self) {
-        if self.stage == Stage::Leaving {
+        if self.destination().is_some() {
             return;
         }
         if self.stage != Stage::Idle && self.stage != Stage::Name {
@@ -278,17 +288,17 @@ impl Login {
 
     pub fn daemon(&mut self, message: ToGreeter) {
         match message {
-            ToGreeter::Starting { session } => {
+            ToGreeter::Starting { session, vt } => {
                 self.hang_up();
                 self.ahead = None;
-                self.stage = Stage::Leaving;
+                self.stage = Stage::Leaving(vt);
                 let known = self.offer.sessions.iter().find(|known| known.id.as_str() == session);
                 let label = known.map_or(&session, |known| &known.label);
                 self.message = format!("Starting {label}…");
                 self.failed = false;
                 self.steps.push(Step::SayGoodbye);
             }
-            ToGreeter::Autologin { user } => {
+            ToGreeter::Autologin { user, .. } => {
                 self.hang_up();
                 self.ahead = None;
                 if let Some(index) = self.entries.iter().position(|entry| entry.name.as_ref() == Some(&user)) {
@@ -306,7 +316,7 @@ impl Login {
     /// No session, so the login screen goes on. Probably the same person
     /// tries again, and the same session.
     fn on_failed(&mut self, reason: &str, log: &[String]) {
-        let session_failed = self.stage == Stage::Leaving || !log.is_empty();
+        let session_failed = self.destination().is_some() || !log.is_empty();
         self.ahead = None;
         self.choices.clean = false;
         if self.offer.sessions.is_empty() {
@@ -376,7 +386,7 @@ impl Login {
         }
         view.choices = self.choices;
         view.phase = match self.stage {
-            Stage::Leaving => Phase::Starting,
+            Stage::Leaving(_) => Phase::Starting,
             Stage::Checking | Stage::Autologin => Phase::Busy,
             // It is on its way.
             Stage::Begun if self.ahead.is_some() => Phase::Busy,
@@ -489,9 +499,10 @@ mod tests {
         submit(&mut login, "pêw");
         assert_eq!(login.steps(), answer("pêw"));
         assert_eq!(phase(&login).0, Phase::Busy);
-        login.daemon(ToGreeter::Starting { session: "mango".to_owned() });
+        login.daemon(ToGreeter::Starting { session: "mango".to_owned(), vt: 2 });
         assert_eq!(login.steps(), [Step::HangUp, Step::SayGoodbye]);
         assert_eq!(phase(&login), (Phase::Starting, "Starting MANGO…".to_owned()));
+        assert_eq!((login.destination(), login.needs_nobody()), (Some(2), true));
         // It is too late for anything else.
         login.request(Request::Cancel);
         submit(&mut login, "x");
@@ -644,13 +655,14 @@ mod tests {
         let mut login = login();
         ask(&mut login);
         submit(&mut login, "pw");
-        login.daemon(ToGreeter::Starting { session: "mango".to_owned() });
+        login.daemon(ToGreeter::Starting { session: "mango".to_owned(), vt: 2 });
         login.steps();
         assert!(!view(&login).can_start_clean);
         login.daemon(ToGreeter::Failed { reason: "It ended.".to_owned(), log: vec!["no\tGPU".to_owned()] });
         assert_eq!(login.steps(), begin(2, "bob", "mango", false));
         assert_eq!(phase(&login), (Phase::Failed, "It ended.\nno GPU".to_owned()));
         assert!(view(&login).can_start_clean);
+        assert_eq!((login.destination(), login.needs_nobody()), (None, false));
         login.select(Choices { user: 1, session: 0, clean: true });
         assert_eq!(login.steps(), begin(3, "bob", "mango", true));
         assert_eq!(phase(&login).0, Phase::Failed);
@@ -662,10 +674,11 @@ mod tests {
     #[test]
     fn what_the_daemon_says_first_comes_before_the_first_attempt() {
         let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false);
-        login.daemon(ToGreeter::Autologin { user: "alice".to_owned() });
+        login.daemon(ToGreeter::Autologin { user: "alice".to_owned(), splash: true });
         login.start();
         assert_eq!(login.steps(), [Step::HangUp]);
         assert_eq!((phase(&login).0, view(&login).choices.user), (Phase::Busy, 0));
+        assert!(login.needs_nobody());
         // Nothing can be typed for it, but it can be stopped.
         submit(&mut login, "pw");
         assert_eq!(login.steps(), []);
@@ -673,6 +686,7 @@ mod tests {
         let mut steps = vec![Step::Cancel];
         steps.extend(begin(1, "alice", "mango", false));
         assert_eq!(login.steps(), steps);
+        assert!(!login.needs_nobody());
 
         let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false);
         login.daemon(ToGreeter::Failed { reason: "It ended.".to_owned(), log: Vec::new() });

@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use mrrp_core::config::Config;
 use mrrp_core::message::{FromGreeter, FromWorker, GreeterKind, Job, ToGreeter, ToWorker, VERSION};
-use mrrp_core::seat::{Action, Event, Rules, Seat, WorkerId};
+use mrrp_core::seat::{Action, Event, Rules, Seat, Start, WorkerId};
 use mrrp_core::state::{self, State};
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::poller::{Interest, Poller};
@@ -29,9 +29,17 @@ use mrrp_sys::socket::Socket;
 use mrrp_sys::vt::{ActiveVt, Vt};
 use mrrp_sys::{During, log};
 
+use crate::ownership;
+
 /// Says that the daemon has been started since the computer was, also after
 /// a crash or an update.
 const STARTED: &str = "/run/mrrp/started";
+
+/// Talks to the boot splash, if there is one.
+const PLYMOUTH: &str = "/usr/bin/plymouth";
+
+/// The boot splash uses this VT.
+const FIRST_VT: u32 = 1;
 
 pub fn run(vt: u32, greeter: GreeterKind) -> io::Result<()> {
     let mut daemon = Daemon::new(vt, greeter)?;
@@ -41,6 +49,7 @@ pub fn run(vt: u32, greeter: GreeterKind) -> io::Result<()> {
     if let Err(e) = &result {
         log!("giving up: {e}");
     }
+    daemon.let_go();
     result
 }
 
@@ -57,6 +66,9 @@ struct Daemon {
     greeter: Option<(WorkerId, Channel<ToGreeter, FromGreeter>)>,
     /// The login screen's VT.
     vt: u32,
+    /// The same. The kernel asks the daemon about it whenever no login screen
+    /// has it.
+    held: Option<Vt>,
     helpers: BTreeMap<u32, Helper>,
     last_helper: u32,
     /// Set when the seat wants to end.
@@ -76,7 +88,12 @@ struct Helper {
     process: Child,
     pidfd: OwnedFd,
     what: String,
+    answer: Option<Answer>,
 }
+
+/// What the seat wants to hear when a helper is done, by whether it has
+/// worked.
+type Answer = fn(bool) -> Event;
 
 /// What the poller has seen. In the order in which it is dealt with, see
 /// [`Event`].
@@ -118,7 +135,8 @@ impl Source {
 
 impl Daemon {
     fn new(vt: u32, greeter: GreeterKind) -> io::Result<Self> {
-        let wanted = [signals::TERMINATE, signals::INTERRUPT, signals::HANG_UP];
+        let (release, acquire) = signals::for_vt();
+        let wanted = [signals::TERMINATE, signals::INTERRUPT, signals::HANG_UP, release, acquire];
         let signals = Signals::block(&wanted).during("blocking signals")?;
         let console = Vt::console()?;
         let active = ActiveVt::open().during("watching the VTs")?;
@@ -130,7 +148,8 @@ impl Daemon {
         log!("login screen on VT {vt}, VT {front} is in front");
         let rules = read_rules();
         let remembered = State::load(Path::new(state::FILE));
-        let seat = Seat::new(vt, front, greeter, rules, remembered, is_first_start(), Instant::now());
+        let start = Start { vt, front, greeter, at_boot: is_first_start(), splash: vt == FIRST_VT };
+        let seat = Seat::new(start, rules, remembered, Instant::now());
         Ok(Self {
             seat,
             console,
@@ -141,6 +160,7 @@ impl Daemon {
             workers: BTreeMap::new(),
             greeter: None,
             vt,
+            held: None,
             helpers: BTreeMap::new(),
             last_helper: 0,
             outcome: None,
@@ -182,6 +202,23 @@ impl Daemon {
 
     fn perform(&mut self, action: Action) -> io::Result<Option<Event>> {
         match action {
+            Action::HoldVt => {
+                if let Err(e) = self.hold_vt() {
+                    log!("taking VT {}: {e}", self.vt);
+                }
+            }
+            Action::HoldSplash => return Ok(self.ask_splash(&["deactivate"], Event::SplashHeld)),
+            Action::EndSplash { is_covered } => {
+                let args: &[&str] = if is_covered { &["quit", "--retain-splash"] } else { &["quit"] };
+                return Ok(self.ask_splash(args, |_| Event::SplashEnded));
+            }
+            Action::KillSplash => {
+                let ended: Answer = |_| Event::SplashEnded;
+                let args = ["kill", "--signal=KILL", "plymouth-start.service"];
+                if !self.run_helper("/usr/bin/systemctl", &args, Some(ended)) {
+                    return Ok(Some(Event::SplashEnded));
+                }
+            }
             Action::StartGreeter(id, kind) => {
                 if let Err(e) = self.start_greeter(id, kind) {
                     return Ok(Some(Event::Gone(id, e.to_string())));
@@ -227,7 +264,9 @@ impl Daemon {
                 }
             }
             Action::DescribeVt(vt) => log!("{}; in front: {}", describe_vt(vt), describe_vt(self.front)),
-            Action::Unlock(session) => self.run_helper("/usr/bin/loginctl", &["unlock-session", &session]),
+            Action::Unlock(session) => {
+                self.run_helper("/usr/bin/loginctl", &["unlock-session", &session], None);
+            }
             Action::Save(state) => {
                 if let Err(e) = state.save(Path::new(state::FILE)) {
                     log!("writing {}: {e}", state::FILE);
@@ -254,18 +293,43 @@ impl Daemon {
 
     fn on_signal(&mut self) -> io::Result<()> {
         while let Some(signal) = self.signals.next(Some(Instant::now()))? {
-            if signal == signals::HANG_UP {
-                log!("reading the configuration again");
-                self.tell(Event::Rules(read_rules()))?;
-            } else {
-                log!("stopping on signal {signal}; sessions go on");
-                self.tell(Event::Stop)?;
+            match signal {
+                signals::HANG_UP => {
+                    log!("reading the configuration again");
+                    self.tell(Event::Rules(read_rules()))?;
+                }
+                signals::TERMINATE | signals::INTERRUPT => {
+                    log!("stopping on signal {signal}; sessions go on");
+                    self.tell(Event::Stop)?;
+                }
+                // The kernel's questions.
+                _ => self.held.iter().for_each(|vt| ownership::answer(vt, signal)),
             }
         }
         Ok(())
     }
 
     // The login screen
+
+    /// Takes its VT, until logind does that for the next one. Opened anew
+    /// each time: the end of a login screen hangs up every descriptor.
+    fn hold_vt(&mut self) -> io::Result<()> {
+        let vt = Vt::open(self.vt)?;
+        ownership::take(&vt)?;
+        self.held = Some(vt);
+        Ok(())
+    }
+
+    /// Leaves a console that can be seen, for whatever comes after this
+    /// daemon. A login screen that is still there has the VT itself.
+    fn let_go(&mut self) {
+        if self.greeter.is_none() && self.held.take().is_some() {
+            match Vt::open(self.vt) {
+                Ok(vt) => ownership::give_back(&vt),
+                Err(e) => log!("{e}"),
+            }
+        }
+    }
 
     fn start_greeter(&mut self, id: WorkerId, kind: GreeterKind) -> io::Result<()> {
         let (ours, theirs) = Socket::pair()?;
@@ -382,8 +446,17 @@ impl Daemon {
 
     // Helpers
 
+    /// Tells the boot splash something. If it cannot be told, the answer is
+    /// there at once.
+    fn ask_splash(&mut self, args: &[&str], answer: Answer) -> Option<Event> {
+        // Most computers have none.
+        let is_told = Path::new(PLYMOUTH).exists() && self.run_helper(PLYMOUTH, args, Some(answer));
+        (!is_told).then(|| answer(false))
+    }
+
     /// Runs a program that does something for the daemon, without waiting.
-    fn run_helper(&mut self, program: &str, args: &[&str]) {
+    /// Returns whether it runs.
+    fn run_helper(&mut self, program: &str, args: &[&str], answer: Option<Answer>) -> bool {
         let what = format!("{program} {}", args.join(" "));
         let start = || -> io::Result<Helper> {
             let mut command = Command::new(program);
@@ -391,7 +464,7 @@ impl Daemon {
             process::reset_signals(&mut command);
             let process = command.spawn()?;
             let pidfd = process::pidfd(&process)?;
-            Ok(Helper { process, pidfd, what: what.clone() })
+            Ok(Helper { process, pidfd, what: what.clone(), answer })
         };
         let id = self.last_helper.wrapping_add(1);
         let started = start().and_then(|helper| {
@@ -402,20 +475,26 @@ impl Daemon {
             Ok(helper) => {
                 self.last_helper = id;
                 self.helpers.insert(id, helper);
+                true
             }
-            Err(e) => log!("running {what}: {e}"),
+            Err(e) => {
+                log!("running {what}: {e}");
+                false
+            }
         }
     }
 
     fn on_helper(&mut self, id: u32) -> io::Result<()> {
         let Some(helper) = self.helpers.get_mut(&id) else { return Ok(()) };
         let Some(status) = helper.process.try_wait()? else { return Ok(()) };
-        if !status.success() {
+        let answer = helper.answer;
+        // Without a boot splash, there is nobody to tell anything.
+        if !status.success() && answer.is_none() {
             log!("{}: {}", helper.what, Ending(status));
         }
         self.poller.remove(&helper.pidfd)?;
         self.helpers.remove(&id);
-        Ok(())
+        answer.map_or(Ok(()), |answer| self.tell(answer(status.success())))
     }
 }
 

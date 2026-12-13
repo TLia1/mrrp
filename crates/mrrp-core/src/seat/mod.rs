@@ -16,7 +16,8 @@ use crate::message::{FromGreeter, FromWorker, GreeterKind, Login, Running, ToGre
 use crate::session::SessionId;
 use crate::state::State;
 
-/// A session that ends sooner did not work, and the login screen says why.
+/// A session that ends sooner after its first frame did not work, and the
+/// login screen says why.
 pub const SETTLING: Duration = Duration::from_secs(3);
 
 /// How long a requested VT switch may take before it is requested again:
@@ -26,8 +27,13 @@ const ASK_AGAIN: Duration = Duration::from_millis(50);
 /// How long a VT switch may take, with all its repetitions.
 const SWITCH_LIMIT: Duration = Duration::from_secs(3);
 
-/// How long the login screen may take to say goodbye.
+/// How long the login screen may take to say goodbye. One that has not shown
+/// anything yet is still looking for the graphics card, which the session
+/// needs as well, so it has [`FIRST_FRAME_LIMIT`].
 const FAREWELL_LIMIT: Duration = Duration::from_millis(400);
+
+/// How long the boot splash may take to stand still, or to end.
+const SPLASH_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a crashed worker costs: otherwise a crash would be a way around
 /// PAM's delay.
@@ -86,6 +92,11 @@ pub enum Event {
     Vt(WorkerId, Result<u32, String>),
     /// This worker's process has ended, or never began, and has been reaped.
     Gone(WorkerId, String),
+    /// The answer to [`Action::HoldSplash`]: whether there is one.
+    SplashHeld(bool),
+    /// The answer to [`Action::EndSplash`] and [`Action::KillSplash`]. There
+    /// is none any more.
+    SplashEnded,
     /// The configuration has been read again.
     Rules(Rules),
     /// The service is to stop. The sessions are to go on.
@@ -95,6 +106,10 @@ pub enum Event {
 /// Something to do, in the order given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// Own the login screen's VT, in graphics mode, for as long as there is
+    /// no login screen: no text console may be seen there, and the kernel
+    /// needs somebody to ask before it switches away.
+    HoldVt,
     /// Start a worker that runs the login screen, and send what follows to it.
     StartGreeter(WorkerId, GreeterKind),
     /// Start a worker that talks to the login screen, if there is an attempt
@@ -117,6 +132,17 @@ pub enum Action {
     DescribeVt(u32),
     /// Unlock a session, by what logind calls it.
     Unlock(String),
+    /// Make the boot splash let go of the screen, but leave its picture there.
+    /// Answered by [`Event::SplashHeld`].
+    HoldSplash,
+    /// End the boot splash, and take its picture away unless something else
+    /// is on the screen already. Answered by [`Event::SplashEnded`].
+    EndSplash {
+        is_covered: bool,
+    },
+    /// The boot splash hangs, and nobody else can draw while it has the
+    /// screen: kill it. Answered by [`Event::SplashEnded`].
+    KillSplash,
     Save(State),
     Log(String),
     /// End the daemon: all is done.
@@ -131,6 +157,8 @@ pub struct Rules {
     pub allow_root: bool,
     pub remember: bool,
     pub reuse: bool,
+    /// How long a session may show nothing. None: as long as it likes.
+    pub start_timeout: Option<Duration>,
     pub environment: Environment,
     /// None: the last one.
     pub default_session: Option<SessionId>,
@@ -152,6 +180,10 @@ impl From<&Config> for Rules {
             allow_root: config.users.allow_root,
             remember: config.users.remember,
             reuse: config.sessions.reuse,
+            start_timeout: match config.sessions.start_timeout {
+                0 => None,
+                seconds => Some(Duration::from_secs(seconds.into())),
+            },
             environment: config.sessions.environment,
             default_session: match &config.sessions.default {
                 DefaultSession::Last => None,
@@ -164,6 +196,39 @@ impl From<&Config> for Rules {
             }),
         }
     }
+}
+
+/// What the daemon finds when it starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Start {
+    /// The login screen's VT.
+    pub vt: u32,
+    /// The VT in front.
+    pub front: u32,
+    pub greeter: GreeterKind,
+    /// The computer has just been switched on, so an autologin is due.
+    pub at_boot: bool,
+    /// The boot splash, if there is one, is the daemon's to end.
+    pub splash: bool,
+}
+
+/// The boot splash. One that were left running would paint the console over
+/// the desktop's last frame whenever its VT comes to the front, so it ends
+/// on every path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Splash {
+    /// There may be one. Nobody has looked yet.
+    Unknown,
+    /// It has been told to stand still.
+    Asked,
+    /// Its picture stays until there is another one.
+    Held,
+    /// The screen has to be empty for what comes next.
+    Ending,
+    /// It has not done what it was told.
+    Dying,
+    /// There is none, or none to care about.
+    Gone,
 }
 
 /// One seat: its login screen, its sessions, and the VT in front of them.
@@ -184,8 +249,12 @@ pub struct Seat {
     greeter_kind: GreeterKind,
     preferred_kind: GreeterKind,
     greeter_failures: u32,
-    /// When to start the next login screen, if there is none.
+    /// When to start the next login screen, if there is none. It may be the
+    /// boot splash that it waits for, but not longer than this.
     greeter_due: Option<Instant>,
+    splash: Splash,
+    /// The login screen's VT is still as the daemon has found it.
+    is_vt_untouched: bool,
     /// An attempt that waits for `not_before`.
     postponed: Option<Attempt>,
     /// No attempt begins before this: PAM's delay after a wrong password.
@@ -211,9 +280,16 @@ struct Greeter {
     fate: Fate,
     /// It has shown something.
     ready: bool,
-    /// None while its VT is in the background: nobody sees it there, and to
-    /// ask would wake it for nothing.
+    /// It has been told that a session starts: it says goodbye, and then
+    /// watches for the session's first frame.
+    leaving: bool,
+    /// Since when its VT is in front, if it is.
+    in_front_since: Option<Instant>,
+    /// None while nobody sees it and nothing is expected of it: to ask would
+    /// wake it for nothing.
     watch: Option<Watch>,
+    /// When it has last said something.
+    heard: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,10 +304,10 @@ enum Fate {
 }
 
 /// How a login screen in front is kept an eye on. One that hangs is worse
-/// than none: it has the keyboard, and with it the keys that switch VTs.
+/// than none: it has the keyboard, and with it the keys that switch VTs. And
+/// one that watches for a session's first frame must not miss it.
 #[derive(Debug)]
 struct Watch {
-    since: Instant,
     ping_at: Instant,
     /// When it has to have answered the last ping.
     answer_by: Option<Instant>,
@@ -246,9 +322,9 @@ impl Greeter {
     /// When it has to have done something, and what it fails to do.
     fn limits(&self) -> impl Iterator<Item = (Instant, &'static str)> {
         let exit = if let Fate::Leaves { by } = self.fate { by } else { None };
-        let watch = self.watch.as_ref().filter(|_| self.listens());
-        let frame = watch.filter(|_| !self.ready).map(|watch| watch.since + FIRST_FRAME_LIMIT);
-        let answer = watch.and_then(|watch| watch.answer_by);
+        let dark_since = self.in_front_since.filter(|_| self.listens() && !self.ready);
+        let frame = dark_since.map(|since| since + FIRST_FRAME_LIMIT);
+        let answer = self.watch.as_ref().filter(|_| self.listens()).and_then(|watch| watch.answer_by);
         [(exit, "does not leave"), (frame, "shows nothing"), (answer, "does not answer")]
             .into_iter()
             .filter_map(|(limit, what)| Some((limit?, what)))
@@ -294,8 +370,9 @@ enum Stage {
     Opening { vt: u32, open: bool, farewell: bool, farewell_by: Instant },
     /// The session's VT is about to come to the front.
     Switching { vt: u32 },
-    /// The session has started, but may still turn out not to work.
-    Settling { vt: u32, since: Instant },
+    /// The session has started, but may still turn out not to work. `covered`
+    /// is when it has drawn its first frame.
+    Settling { vt: u32, since: Instant, covered: Option<Instant> },
     /// A user is logged in.
     Running { vt: u32 },
     /// The session has ended. The worker answers for its VT until that is in
@@ -347,16 +424,8 @@ enum Purpose {
 
 impl Seat {
     /// A seat without a login screen: the first [`Event::Time`] starts one.
-    /// `at_boot` is whether an autologin is due.
-    pub fn new(
-        vt: u32,
-        front: u32,
-        greeter: GreeterKind,
-        rules: Rules,
-        remembered: State,
-        at_boot: bool,
-        now: Instant,
-    ) -> Self {
+    pub fn new(start: Start, rules: Rules, remembered: State, now: Instant) -> Self {
+        let Start { vt, front, greeter, at_boot, splash } = start;
         let mut seat = Self {
             vt,
             front,
@@ -370,6 +439,8 @@ impl Seat {
             preferred_kind: greeter,
             greeter_failures: 0,
             greeter_due: Some(now),
+            splash: if splash { Splash::Unknown } else { Splash::Gone },
+            is_vt_untouched: true,
             postponed: None,
             not_before: now,
             switch: None,
@@ -395,6 +466,8 @@ impl Seat {
             Event::Worker(id, message) => self.on_worker(id, message),
             Event::Vt(id, vt) => self.on_vt_found(id, vt),
             Event::Gone(id, how) => self.on_gone(id, &how),
+            Event::SplashHeld(held) => self.on_splash_held(held),
+            Event::SplashEnded => self.on_splash_ended(),
             Event::Rules(rules) => self.on_rules(rules),
             Event::Stop => self.on_stop(),
         }
@@ -410,12 +483,13 @@ impl Seat {
     pub fn deadline(&self) -> Option<Instant> {
         let stages = self.workers.values().filter_map(|worker| match worker.stage {
             Stage::Opening { open: true, farewell_by, .. } => Some(farewell_by),
-            Stage::Settling { since, .. } => Some(since + SETTLING),
+            Stage::Settling { covered: Some(covered), .. } => Some(covered + SETTLING),
+            // What is waited for is the login screen's next answer.
             _ => None,
         });
         stages
             .chain(self.switch.as_ref().map(|switch| switch.ask_at))
-            .chain(self.postponed.as_ref().map(|_| self.not_before))
+            .chain(self.postponed.as_ref().filter(|_| !self.is_waiting_for_splash()).map(|_| self.not_before))
             .chain(self.greeter_due)
             .chain(self.greeter.as_ref().and_then(Greeter::deadline))
             .chain(self.stopping)
@@ -426,7 +500,9 @@ impl Seat {
         if self.greeter_due.is_some_and(|due| self.now >= due) {
             self.start_greeter();
         }
+        // An autologin waits until there is a login screen to be told of it.
         if self.now >= self.not_before
+            && !self.is_waiting_for_splash()
             && let Some(attempt) = self.postponed.take()
         {
             self.begin(attempt);
@@ -437,11 +513,18 @@ impl Seat {
         let ids: Vec<WorkerId> = self.workers.keys().copied().collect();
         for id in ids {
             match self.stage(id) {
-                Some(Stage::Opening { open: true, farewell_by, .. }) if self.now >= farewell_by => {
-                    self.log("the login screen takes too long to say goodbye, going on without it");
-                    self.show_session(id);
+                Some(Stage::Opening { open: true, farewell, farewell_by, .. }) => {
+                    // Nobody says goodbye where nobody is.
+                    let is_awaited = !farewell && self.is_saying_goodbye();
+                    if is_awaited && self.now >= farewell_by {
+                        self.log("the login screen takes too long to say goodbye, going on without it");
+                    }
+                    if !is_awaited || self.now >= farewell_by {
+                        self.show_session(id);
+                    }
                 }
-                Some(Stage::Settling { vt, since }) if self.now >= since + SETTLING => {
+                Some(Stage::Settling { vt, since, covered: None }) => self.wait_for_picture(id, vt, since),
+                Some(Stage::Settling { vt, covered: Some(covered), .. }) if self.now >= covered + SETTLING => {
                     self.set_stage(id, Stage::Running { vt });
                     if let Some((user, session)) = self.workers[&id].login.clone() {
                         self.remember(&user, Some(&session));
@@ -452,7 +535,8 @@ impl Seat {
             }
         }
         self.watch_greeter();
-        if self.stopping.is_some_and(|limit| self.greeter.is_none() || self.now >= limit) {
+        let is_done = self.greeter.is_none() && self.splash != Splash::Ending;
+        if self.stopping.is_some_and(|limit| is_done || self.now >= limit) {
             self.act(Action::Exit);
         }
     }
@@ -460,6 +544,11 @@ impl Seat {
     fn on_stop(&mut self) {
         self.stopping = Some(self.now + STOP_LIMIT);
         self.greeter_due = None;
+        // Whatever comes after this daemon finds a console that can be seen.
+        if matches!(self.splash, Splash::Asked | Splash::Held) {
+            self.splash = Splash::Ending;
+            self.act(Action::EndSplash { is_covered: false });
+        }
         self.abandon_attempt();
         self.dismiss_greeter();
     }
@@ -476,12 +565,90 @@ impl Seat {
         }
     }
 
+    // The boot splash
+
+    /// Makes the boot splash ready for a login screen. False if that has to
+    /// wait: it is started later then, when the splash has answered, or when
+    /// it has had the time to.
+    fn prepare_splash(&mut self) -> bool {
+        match (self.splash, self.greeter_kind) {
+            (Splash::Unknown, GreeterKind::Graphical) => {
+                self.splash = Splash::Asked;
+                self.act(Action::HoldSplash);
+            }
+            // It needs the console, which the splash would cover.
+            (Splash::Unknown | Splash::Asked | Splash::Held, GreeterKind::Text) => {
+                self.splash = Splash::Ending;
+                self.act(Action::EndSplash { is_covered: false });
+            }
+            (Splash::Asked | Splash::Ending, _) => {
+                self.log("the boot splash does not answer, killing it");
+                self.splash = Splash::Dying;
+                self.act(Action::KillSplash);
+            }
+            (Splash::Dying, _) => {
+                self.log("the boot splash cannot be killed, going on regardless");
+                self.splash = Splash::Gone;
+                return true;
+            }
+            (Splash::Held, GreeterKind::Graphical) | (Splash::Gone, _) => return true,
+        }
+        self.greeter_due = Some(self.now + SPLASH_LIMIT);
+        false
+    }
+
+    /// Whether there is no login screen yet because of it.
+    fn is_waiting_for_splash(&self) -> bool {
+        matches!(self.splash, Splash::Asked | Splash::Ending | Splash::Dying)
+    }
+
+    fn on_splash_held(&mut self, held: bool) {
+        if self.splash == Splash::Asked {
+            if held {
+                self.log("the boot splash stands still, until there is something else to see");
+            }
+            self.splash = if held { Splash::Held } else { Splash::Gone };
+            self.greeter_due = self.greeter_due.map(|_| self.now);
+        }
+    }
+
+    fn on_splash_ended(&mut self) {
+        if matches!(self.splash, Splash::Ending | Splash::Dying) {
+            self.splash = Splash::Gone;
+            self.greeter_due = self.greeter_due.map(|_| self.now);
+        }
+    }
+
+    /// There is another picture on the screen now, or nobody waits for one.
+    fn end_splash(&mut self) {
+        if self.splash == Splash::Held {
+            self.splash = Splash::Gone;
+            self.act(Action::EndSplash { is_covered: true });
+        }
+    }
+
     // The login screen
 
     fn start_greeter(&mut self) {
         self.greeter_due = None;
+        if !self.prepare_splash() {
+            return;
+        }
+        if self.is_vt_untouched {
+            self.hold_vt();
+        }
         let (id, kind) = (self.new_worker(Stage::Greeter, false), self.greeter_kind);
-        self.greeter = Some(Greeter { id, kind, since: self.now, fate: Fate::Stays, ready: false, watch: None });
+        self.greeter = Some(Greeter {
+            id,
+            kind,
+            since: self.now,
+            fate: Fate::Stays,
+            ready: false,
+            leaving: false,
+            in_front_since: None,
+            watch: None,
+            heard: self.now,
+        });
         self.act(Action::StartGreeter(id, kind));
         let remembered = if self.rules.remember { self.remembered.for_message() } else { State::default() };
         self.tell_greeter(ToGreeter::Hello { version: VERSION, remembered });
@@ -490,9 +657,16 @@ impl Seat {
         }
     }
 
+    /// Not before the boot splash has let go of it.
+    fn hold_vt(&mut self) {
+        self.is_vt_untouched = false;
+        self.act(Action::HoldVt);
+    }
+
     /// Ends the login screen: its work is done. A new one follows, which
     /// knows nothing of what was typed into this one.
     fn dismiss_greeter(&mut self) {
+        self.end_splash();
         let by = Some(self.now + ANSWER_LIMIT);
         if let Some(greeter) = self.greeter.as_mut().filter(|greeter| greeter.listens()) {
             greeter.fate = Fate::Leaves { by };
@@ -500,11 +674,37 @@ impl Seat {
         }
     }
 
+    /// Whether a session waits for the login screen to say goodbye, or to
+    /// see its first frame.
+    fn is_saying_goodbye(&self) -> bool {
+        self.greeter.as_ref().is_some_and(|greeter| greeter.listens() && greeter.leaving)
+    }
+
+    /// Since when a session has had the screen without drawing anything, as
+    /// far as the login screen has said.
+    fn dark_since(&self) -> Option<Instant> {
+        self.workers.values().find_map(|worker| match worker.stage {
+            Stage::Settling { since, covered: None, .. } => Some(since),
+            _ => None,
+        })
+    }
+
+    /// When that session has had enough time.
+    fn picture_due(&self) -> Option<Instant> {
+        Some(self.dark_since()? + self.rules.start_timeout?)
+    }
+
     /// Asks the login screen whether it is alive, and kills it if it is not.
     fn watch_greeter(&mut self) {
-        let (now, in_front) = (self.now, self.front == self.vt);
+        let (now, in_front, due) = (self.now, self.front == self.vt, self.picture_due());
+        let is_needed = in_front || self.dark_since().is_some();
         let Some(greeter) = &mut self.greeter else { return };
-        if !in_front {
+        if in_front {
+            greeter.in_front_since.get_or_insert(now);
+        } else {
+            greeter.in_front_since = None;
+        }
+        if !is_needed {
             greeter.watch = None;
         }
         if let Some(what) = greeter.failure(now) {
@@ -513,10 +713,14 @@ impl Seat {
             self.log(format!("the login screen {what}, killing it"));
             return self.act(Action::TellWorker(id, ToWorker::KillGreeter));
         }
-        if !in_front || !greeter.listens() {
+        if !is_needed || !greeter.listens() {
             return;
         }
-        let watch = greeter.watch.get_or_insert(Watch { since: now, ping_at: now, answer_by: None });
+        let watch = greeter.watch.get_or_insert(Watch { ping_at: now, answer_by: None });
+        // Whoever has not seen a session's picture by then has to be awake.
+        if let Some(due) = due.filter(|due| *due > now) {
+            watch.ping_at = watch.ping_at.min(due);
+        }
         if now >= watch.ping_at {
             watch.ping_at = now + PING_EVERY;
             watch.answer_by.get_or_insert(now + ANSWER_LIMIT);
@@ -532,6 +736,7 @@ impl Seat {
         if self.stopping.is_some() {
             return;
         }
+        self.hold_vt();
         if let Fate::Leaves { .. } = greeter.fate {
             self.greeter_failures = 0;
             self.greeter_due = Some(self.now);
@@ -570,7 +775,8 @@ impl Seat {
     /// soon as there is one to say it.
     fn tell_failure(&mut self, reason: String, log: Vec<String>) {
         let message = ToGreeter::Failed { reason, log };
-        if self.greeter.as_ref().is_some_and(Greeter::listens) {
+        if let Some(greeter) = self.greeter.as_mut().filter(|greeter| greeter.listens()) {
+            greeter.leaving = false;
             self.act(Action::TellGreeter(message));
         } else {
             self.untold = Some(message);
@@ -582,6 +788,7 @@ impl Seat {
             return;
         };
         // Whatever it says, it is alive.
+        greeter.heard = self.now;
         if let Some(watch) = &mut greeter.watch {
             watch.answer_by = None;
         }
@@ -589,9 +796,10 @@ impl Seat {
             FromGreeter::FirstFrame => {
                 greeter.ready = true;
                 // One that started in the background had to wait for its turn.
-                let since = greeter.watch.as_ref().map_or(greeter.since, |watch| watch.since);
+                let since = greeter.in_front_since.unwrap_or(greeter.since);
                 let took = self.now.duration_since(since).as_millis();
                 self.log(format!("the login screen is ready after {took} ms"));
+                self.end_splash();
             }
             FromGreeter::Alive => {}
             FromGreeter::Begin { attempt, user, session, clean } => {
@@ -601,6 +809,7 @@ impl Seat {
             }
             FromGreeter::Cancel => self.abandon_attempt(),
             FromGreeter::FarewellShown => self.on_farewell(),
+            FromGreeter::Covered => self.on_covered(),
         }
     }
 
@@ -633,9 +842,16 @@ impl Seat {
             // It ends with the login screen gone, or told what went wrong.
             self.log("a session is about to come to the front, not beginning another login");
         } else if self.stopping.is_none() {
-            // As soon as the delay has passed, see `on_time`.
-            self.postponed = Some(attempt);
+            self.postpone(attempt);
         }
+    }
+
+    /// It begins as soon as the delay has passed, see [`Self::on_time`]. From
+    /// now on the login screen is about this one, and not about a session
+    /// whose worker is still busy with the log.
+    fn postpone(&mut self, attempt: Attempt) {
+        self.failure = None;
+        self.postponed = Some(attempt);
     }
 
     fn plan_autologin(&mut self) {
@@ -643,14 +859,15 @@ impl Seat {
         let last = || self.remembered.last_session.get(&user).filter(|_| self.rules.remember);
         let session = session.or_else(|| self.rules.default_session.clone()).or_else(|| last().cloned());
         let (environment, allow_root) = (self.rules.environment, self.rules.allow_root);
-        self.postponed = Some(Attempt { number: None, login: Login { user, session, environment, allow_root } });
+        self.postpone(Attempt { number: None, login: Login { user, session, environment, allow_root } });
     }
 
     fn begin(&mut self, Attempt { number, login }: Attempt) {
         let worker = self.new_worker(Stage::Authenticating, number.is_none());
         if number.is_none() {
             self.log(format!("logging {} in without a password", login.user));
-            self.tell_greeter(ToGreeter::Autologin { user: login.user.clone() });
+            let splash = self.splash == Splash::Held;
+            self.tell_greeter(ToGreeter::Autologin { user: login.user.clone(), splash });
         }
         self.act(Action::StartLogin { worker, attempt: number, login });
     }
@@ -703,11 +920,9 @@ impl Seat {
             (FromWorker::Accepted { user, session, running }, Stage::Authenticating) => {
                 self.on_accepted(id, user, session, running);
             }
+            // It is shown as soon as the login screen agrees, see `on_time`.
             (FromWorker::SessionOpen, Stage::Opening { vt, farewell, farewell_by, .. }) => {
                 self.set_stage(id, Stage::Opening { vt, open: true, farewell, farewell_by });
-                if farewell {
-                    self.show_session(id);
-                }
             }
             (FromWorker::Ended { how }, Stage::Greeter) => self.log(format!("the login screen has ended: {how}")),
             (FromWorker::Failed { reason }, Stage::Greeter) => {
@@ -718,7 +933,7 @@ impl Seat {
                 let vt = if let Stage::Opening { vt, .. } = stage { Some(vt) } else { None };
                 self.set_stage(id, Stage::Closing { vt });
             }
-            (FromWorker::Ended { how }, Stage::Settling { vt, since }) => {
+            (FromWorker::Ended { how }, Stage::Settling { vt, since, .. }) => {
                 let lived = self.now.duration_since(since);
                 self.log(format!("the session on VT {vt} has ended after {} ms: {how}", lived.as_millis()));
                 self.failure = Some((id, format!("The session ended after {:.1} s: {how}", lived.as_secs_f32())));
@@ -742,7 +957,7 @@ impl Seat {
         let running = running.filter(|running| self.rules.reuse && !self.is_left_behind(running.vt));
         if let Some(Running { id: name, vt }) = running {
             self.log(format!("{user} returns to session {name} on VT {vt}"));
-            self.act(Action::TellWorker(id, ToWorker::Release));
+            self.act(Action::TellWorker(id, ToWorker::Release { explain: false }));
             self.set_stage(id, Stage::Closing { vt: None });
             // Whoever locked it meant it, so that takes a password.
             if !self.workers.get(&id).is_some_and(|worker| worker.autologin) {
@@ -765,19 +980,23 @@ impl Seat {
             Ok(vt) => vt,
             Err(e) => {
                 self.log(format!("finding a VT for {user}: {e}"));
-                self.act(Action::TellWorker(id, ToWorker::Release));
+                self.act(Action::TellWorker(id, ToWorker::Release { explain: false }));
                 self.set_stage(id, Stage::Closing { vt: None });
                 return self.tell_failure(format!("There is no room for another session: {e}"), Vec::new());
             }
         };
-        let starting = ToGreeter::Starting { session: session.to_string() };
+        let starting = ToGreeter::Starting { session: session.to_string(), vt };
         self.log(format!("{user} is logging in to {session} on VT {vt}"));
-        // Nobody says goodbye where nobody is.
-        let farewell = self.greeter.as_ref().is_none_or(|greeter| !greeter.listens());
+        let mut limit = FAREWELL_LIMIT;
+        if let Some(greeter) = self.greeter.as_mut().filter(|greeter| greeter.listens()) {
+            greeter.leaving = true;
+            if !greeter.ready {
+                limit = FIRST_FRAME_LIMIT;
+            }
+        }
         self.tell_greeter(starting);
         self.act(Action::TellWorker(id, ToWorker::OpenSession { vt }));
-        let farewell_by = self.now + FAREWELL_LIMIT;
-        self.set_stage(id, Stage::Opening { vt, open: false, farewell, farewell_by });
+        self.set_stage(id, Stage::Opening { vt, open: false, farewell: false, farewell_by: self.now + limit });
     }
 
     fn on_gone(&mut self, id: WorkerId, how: &str) {
@@ -831,9 +1050,40 @@ impl Seat {
         let Some(id) = self.attempt() else { return };
         if let Some(Stage::Opening { vt, open, farewell_by, .. }) = self.stage(id) {
             self.set_stage(id, Stage::Opening { vt, open, farewell: true, farewell_by });
-            if open {
-                self.show_session(id);
-            }
+        }
+    }
+
+    /// The login screen has seen the session's first frame.
+    fn on_covered(&mut self) {
+        let Some(id) = self.attempt() else { return };
+        if let Some(Stage::Settling { vt, since, covered: None }) = self.stage(id) {
+            let took = self.now.duration_since(since).as_millis();
+            self.log(format!("the session on VT {vt} has drawn its first frame after {took} ms"));
+            self.set_stage(id, Stage::Settling { vt, since, covered: Some(self.now) });
+            self.end_splash();
+        }
+    }
+
+    /// A session has not drawn anything yet, as far as anybody has said.
+    fn wait_for_picture(&mut self, id: WorkerId, vt: u32, since: Instant) {
+        let watcher = self.greeter.as_ref().filter(|greeter| greeter.kind == GreeterKind::Graphical);
+        let Some(heard) = watcher.filter(|_| self.is_saying_goodbye()).map(|greeter| greeter.heard) else {
+            // Nobody can tell, so all that counts is that it runs.
+            return self.set_stage(id, Stage::Settling { vt, since, covered: Some(self.now) });
+        };
+        // One that hangs has seen nothing either. Only one that is awake may
+        // take somebody away from a session.
+        if self.picture_due().is_none_or(|due| heard < due) {
+            return;
+        }
+        let waited = self.now.duration_since(since).as_secs();
+        self.log(format!("the session on VT {vt} has drawn nothing for {waited} s, going back; it goes on"));
+        self.set_stage(id, Stage::Running { vt });
+        let way_back = if self.rules.reuse { " Log in again to return to it." } else { "" };
+        let reason = format!("The session has shown nothing for {waited} s. It is still running.{way_back}");
+        self.tell_failure(reason, Vec::new());
+        if self.front == vt {
+            self.switch_to(self.vt, Purpose::LoginScreen);
         }
     }
 
@@ -901,7 +1151,7 @@ impl Seat {
         self.act(Action::DescribeVt(target));
         match purpose {
             Purpose::Start(id) => {
-                self.act(Action::TellWorker(id, ToWorker::Release));
+                self.act(Action::TellWorker(id, ToWorker::Release { explain: false }));
                 self.set_stage(id, Stage::Closing { vt: Some(target) });
                 self.tell_failure("The screen did not change to the new session.".to_owned(), Vec::new());
             }
@@ -927,7 +1177,7 @@ impl Seat {
                 Purpose::LoginScreen => {}
                 Purpose::Start(id) => {
                     self.act(Action::TellWorker(id, ToWorker::Go));
-                    self.set_stage(id, Stage::Settling { vt, since: self.now });
+                    self.set_stage(id, Stage::Settling { vt, since: self.now, covered: None });
                 }
                 Purpose::Return(user) => {
                     self.remember(&user, None);
@@ -954,7 +1204,8 @@ impl Seat {
             })
             .collect();
         for (id, vt) in ended {
-            self.act(Action::TellWorker(id, ToWorker::Release));
+            let explain = self.failure.as_ref().is_some_and(|(failed, _)| *failed == id);
+            self.act(Action::TellWorker(id, ToWorker::Release { explain }));
             self.set_stage(id, Stage::Closing { vt: Some(vt) });
         }
     }

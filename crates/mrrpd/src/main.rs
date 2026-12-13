@@ -6,6 +6,7 @@
 mod daemon;
 mod greeter;
 mod keys;
+mod ownership;
 mod worker;
 
 use std::process::ExitCode;

@@ -15,6 +15,13 @@ use GreeterKind::{Graphical, Text};
 const FOREIGN_VT: u32 = 2;
 const FOREIGN_USER: &str = "carol";
 
+/// How long a session may show nothing. Not what is the default, so that the
+/// tests cannot rely on how that compares to other limits.
+const START_TIMEOUT: Duration = Duration::from_secs(7);
+
+/// How long the login screen leaves the boot splash alone for an autologin.
+const QUIET_LIMIT: Duration = Duration::from_secs(5);
+
 /// A text login. Nobody has any business there but the person who went there.
 const TEXT_VT: u32 = 12;
 
@@ -27,6 +34,7 @@ fn rules() -> Rules {
         allow_root: false,
         remember: true,
         reuse: true,
+        start_timeout: Some(START_TIMEOUT),
         environment: Environment::LoginShell,
         default_session: None,
         autologin: None,
@@ -52,6 +60,8 @@ enum Doing {
     Desktop {
         vt: u32,
         since: Instant,
+        /// When there was something to see.
+        drawn: Option<Instant>,
     },
     /// The desktop has ended. The VT must not be seen until it is released.
     Ended(u32),
@@ -79,6 +89,20 @@ struct Screen {
     drawn: bool,
     /// It hears nothing, says nothing and does nothing.
     frozen: bool,
+    /// It lets the boot splash have the screen until then.
+    quiet_until: Option<Instant>,
+    /// It looks for the first picture on this VT.
+    watches: Option<u32>,
+}
+
+/// The boot splash.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Plymouth {
+    /// It draws, and it has the login screen's VT.
+    Runs,
+    /// Its picture is on the screen, and it does nothing.
+    Holds,
+    Gone,
 }
 
 struct World {
@@ -91,6 +115,11 @@ struct World {
     /// The VTs of desktops whose worker has crashed. They go on without it.
     orphans: Vec<u32>,
     greeter: Option<Screen>,
+    plymouth: Plymouth,
+    /// What it has not answered yet, and since when.
+    plymouth_owes: Option<(Event, Instant)>,
+    /// The daemon owns the login screen's VT.
+    vt_is_held: bool,
     attempts: u32,
     reuse: bool,
     /// PAM's delay, as a person would time it.
@@ -105,15 +134,19 @@ struct World {
 
 impl World {
     fn new(rules: Rules, at_boot: bool) -> Self {
-        Self::with(Graphical, rules, at_boot)
+        Self::with(Graphical, rules, at_boot, Plymouth::Gone)
     }
 
-    fn with(kind: GreeterKind, rules: Rules, at_boot: bool) -> Self {
+    fn with(greeter: GreeterKind, rules: Rules, at_boot: bool, plymouth: Plymouth) -> Self {
         let now = Instant::now();
         let reuse = rules.reuse;
+        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, greeter, at_boot, splash: true };
         let mut world = Self {
-            seat: Seat::new(LOGIN_VT, LOGIN_VT, kind, rules, State::default(), at_boot, now),
+            seat: Seat::new(start, rules, State::default(), now),
             now,
+            plymouth,
+            plymouth_owes: None,
+            vt_is_held: false,
             front: LOGIN_VT,
             wanted: None,
             workers: BTreeMap::new(),
@@ -128,6 +161,9 @@ impl World {
             over: None,
         };
         world.tell(Event::Time);
+        if plymouth == Plymouth::Gone {
+            world.plymouth_answers();
+        }
         world
     }
 
@@ -147,9 +183,34 @@ impl World {
     /// Does what the seat wants, if it may want that.
     fn perform(&mut self, action: Action, answers: &mut Vec<Event>) {
         match action {
+            Action::HoldSplash => {
+                let held = self.plymouth == Plymouth::Runs;
+                self.plymouth_owes = Some((Event::SplashHeld(held), self.now));
+            }
+            Action::EndSplash { is_covered } => {
+                let has_picture = self.greeter.is_some_and(|screen| screen.drawn) || self.somebody_has_drawn();
+                assert!(!is_covered || has_picture || self.may_leave, "the splash ends too early");
+                self.plymouth = Plymouth::Gone;
+                self.plymouth_owes = Some((Event::SplashEnded, self.now));
+            }
+            Action::KillSplash => {
+                assert!(self.has_splash_taken_too_long(), "the splash has done nothing wrong");
+                self.plymouth = Plymouth::Gone;
+                self.plymouth_owes = Some((Event::SplashEnded, self.now));
+            }
+            Action::HoldVt => {
+                assert!(self.greeter.is_none(), "the login screen loses its VT");
+                assert!(self.plymouth != Plymouth::Runs, "the splash loses its VT");
+                self.vt_is_held = true;
+            }
             Action::StartGreeter(id, kind) => {
                 assert!(self.greeter.is_none(), "two login screens");
-                self.greeter = Some(Screen { id, kind, showing: Showing::Name, drawn: false, frozen: false });
+                assert!(std::mem::take(&mut self.vt_is_held), "VT {LOGIN_VT} was nobody's");
+                assert!(kind == Graphical || self.plymouth == Plymouth::Gone, "the splash hides the text greeter");
+                let showing = Showing::Name;
+                let screen =
+                    Screen { id, kind, showing, drawn: false, frozen: false, quiet_until: None, watches: None };
+                self.greeter = Some(screen);
                 self.workers.insert(id, (Doing::Greeter, String::new()));
             }
             Action::StartLogin { worker, attempt, login } => {
@@ -202,13 +263,22 @@ impl World {
 
     fn greeter_hears(&mut self, message: ToGreeter) -> Option<Event> {
         if message == ToGreeter::Exit {
-            let settled = self
-                .workers
-                .values()
-                .any(|(doing, _)| matches!(doing, Doing::Desktop { since, .. } if self.now >= *since + SETTLING));
+            let blind = self.greeter.is_some_and(|screen| screen.kind == Text || screen.watches.is_none());
+            let settled = |doing: &Doing| match *doing {
+                Doing::Desktop { vt, since, drawn } => {
+                    let seen = if blind { Some(since) } else { drawn };
+                    // Or somebody returns to one that has drawn nothing yet.
+                    seen.is_some_and(|seen| self.now >= seen + SETTLING)
+                        || vt == self.front && self.now >= since + START_TIMEOUT
+                }
+                _ => false,
+            };
+            let settled = self.workers.values().any(|(doing, _)| settled(doing));
             let returned = self.front == FOREIGN_VT || self.orphans.contains(&self.front);
             assert!(settled || returned || self.may_leave, "the login screen must leave too early: {:?}", self.workers);
         }
+        let awaits_picture =
+            self.workers.values().any(|(doing, _)| matches!(doing, Doing::Desktop { drawn: None, .. }));
         let screen = self.greeter.as_mut().expect("somebody to talk to");
         if screen.frozen {
             return None;
@@ -216,12 +286,22 @@ impl World {
         match message {
             ToGreeter::Hello { .. } => {}
             ToGreeter::Conversation { .. } => unreachable!("the seat does not see sockets"),
-            ToGreeter::Starting { .. } => screen.showing = Showing::Goodbye,
-            ToGreeter::Failed { .. } => screen.showing = Showing::Name,
-            ToGreeter::Autologin { .. } => screen.showing = Showing::Waiting(0),
+            ToGreeter::Starting { vt, .. } => {
+                screen.showing = Showing::Goodbye;
+                screen.watches = Some(vt);
+            }
+            ToGreeter::Failed { .. } => {
+                screen.showing = Showing::Name;
+                screen.watches = None;
+            }
+            ToGreeter::Autologin { splash, .. } => {
+                screen.showing = Showing::Waiting(0);
+                assert_eq!(splash, self.plymouth == Plymouth::Holds);
+                screen.quiet_until = splash.then_some(self.now + QUIET_LIMIT);
+            }
             ToGreeter::Exit => self.workers.get_mut(&screen.id).expect("it runs").0 = Doing::Exiting,
             ToGreeter::Ping => {
-                assert_eq!(self.front, LOGIN_VT, "woken where nobody sees it");
+                assert!(self.front == LOGIN_VT || awaits_picture, "woken where nobody sees it");
                 return Some(Event::Greeter(screen.id, FromGreeter::Alive));
             }
         }
@@ -240,10 +320,10 @@ impl World {
             }
             (ToWorker::Go, Doing::Open(vt)) => {
                 assert_eq!(self.front, *vt, "the session starts where nobody sees it");
-                Doing::Desktop { vt: *vt, since: self.now }
+                Doing::Desktop { vt: *vt, since: self.now, drawn: None }
             }
-            (ToWorker::Release, Doing::Accepted | Doing::Open(_)) => Doing::Exiting,
-            (ToWorker::Release, Doing::Ended(vt)) => {
+            (ToWorker::Release { explain: false }, Doing::Accepted | Doing::Open(_)) => Doing::Exiting,
+            (ToWorker::Release { .. }, Doing::Ended(vt)) => {
                 let stuck = self.waiting_for_login_vt.is_some_and(|since| self.now >= since + SWITCH_LIMIT);
                 assert!(self.front != *vt || stuck, "the console of VT {vt} is seen");
                 Doing::Exiting
@@ -297,6 +377,43 @@ impl World {
         self.may_leave = false;
     }
 
+    /// The boot splash does what it was told.
+    fn plymouth_answers(&mut self) {
+        let Some((answer, _)) = self.plymouth_owes.take() else { return };
+        if answer == Event::SplashHeld(true) && self.plymouth == Plymouth::Runs {
+            self.plymouth = Plymouth::Holds;
+        }
+        self.tell(answer);
+    }
+
+    fn has_splash_taken_too_long(&self) -> bool {
+        self.plymouth_owes.as_ref().is_some_and(|(_, since)| self.now >= *since + SPLASH_LIMIT)
+    }
+
+    /// Or has had the time to, if no login screen was there to see it.
+    fn somebody_has_drawn(&self) -> bool {
+        let has_drawn = |doing: &Doing| match *doing {
+            Doing::Desktop { since, drawn, .. } => drawn.is_some() || self.now >= since + SETTLING,
+            _ => false,
+        };
+        let any = self.workers.values().any(|(doing, _)| has_drawn(doing));
+        any || [FOREIGN_VT, TEXT_VT].contains(&self.front) || self.orphans.contains(&self.front)
+    }
+
+    /// The desktop has something to show, which it can do only in front.
+    fn paint(&mut self, id: WorkerId) {
+        let front = self.front;
+        let Some((Doing::Desktop { vt, drawn: drawn @ None, .. }, _)) = self.workers.get_mut(&id) else { return };
+        if *vt != front {
+            return;
+        }
+        *drawn = Some(self.now);
+        if let Some(screen) = self.screen().filter(|screen| screen.kind == Graphical && screen.watches == Some(front)) {
+            let id = screen.id;
+            self.tell(Event::Greeter(id, FromGreeter::Covered));
+        }
+    }
+
     /// Lets a worker take the next step, the good one or another.
     fn work(&mut self, id: WorkerId, goes_well: bool) {
         let Some((doing, user)) = self.workers.get(&id).cloned() else { return };
@@ -329,7 +446,8 @@ impl World {
             }
             Doing::Exiting => return self.end(id),
             Doing::Greeter => return self.draw(),
-            Doing::Accepted | Doing::Open(_) | Doing::Desktop { .. } | Doing::Ended(_) => return,
+            Doing::Desktop { .. } => return self.paint(id),
+            Doing::Accepted | Doing::Open(_) | Doing::Ended(_) => return,
         };
         let refused = matches!(message, FromWorker::Denied { .. });
         self.workers.get_mut(&id).expect("it is there").0 = next;
@@ -349,8 +467,13 @@ impl World {
 
     fn draw(&mut self) {
         // A console can be written to at any time.
-        let in_front = self.front == LOGIN_VT;
-        if let Some(screen) = self.screen().filter(|screen| !screen.drawn && (in_front || screen.kind == Text)) {
+        let (in_front, now) = (self.front == LOGIN_VT, self.now);
+        let is_quiet = |screen: &Screen| {
+            matches!(screen.showing, Showing::Waiting(0) | Showing::Goodbye)
+                && screen.quiet_until.is_some_and(|until| now < until)
+        };
+        let may_draw = |screen: &&mut Screen| !screen.drawn && (in_front && !is_quiet(screen) || screen.kind == Text);
+        if let Some(screen) = self.screen().filter(may_draw) {
             screen.drawn = true;
             let id = screen.id;
             self.tell(Event::Greeter(id, FromGreeter::FirstFrame));
@@ -399,6 +522,7 @@ impl World {
     fn calm_down(&mut self) {
         // Long enough to notice one login screen after the other that hangs.
         for _ in 0..400 {
+            self.plymouth_answers();
             if let Some(vt) = self.wanted.take() {
                 self.come_to_front(vt);
             }
@@ -425,6 +549,10 @@ impl World {
         assert_eq!(self.workers[&screen.id].0, Doing::Greeter);
         let in_front = self.front == LOGIN_VT;
         assert!(!in_front || screen.drawn && !screen.frozen, "the login screen hangs: {screen:?}");
+        // Somebody who went elsewhere at once finds the splash when they
+        // return, until the login screen draws.
+        let is_untouched = !in_front && !screen.drawn;
+        assert!(self.plymouth == Plymouth::Gone || is_untouched, "the splash would stay forever");
         match screen.showing {
             // It is asked as soon as somebody goes there.
             _ if screen.frozen => {}
@@ -585,7 +713,7 @@ fn autologin_does_not_go_round_in_circles() {
     let asking = world.worker(|doing| matches!(doing, Doing::Asking(_)));
     world.work(asking, true);
     world.work(asking, true);
-    world.pass(FAREWELL_LIMIT);
+    world.say_goodbye();
     let vt = world.wanted.take().unwrap();
     world.come_to_front(vt);
     world.pass(Duration::from_secs(1));
@@ -615,10 +743,11 @@ fn an_autologin_unlocks_nothing() {
     for rules in [rules(), autologin(true)] {
         let now = Instant::now();
         let without_password = rules.autologin.is_some();
-        let mut seat = Seat::new(LOGIN_VT, LOGIN_VT, Graphical, rules, State::default(), true, now);
+        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, greeter: Graphical, at_boot: true, splash: false };
+        let mut seat = Seat::new(start, rules, State::default(), now);
         let mut actions = seat.on(Event::Time, now);
         if !without_password {
-            let Action::StartGreeter(greeter, _) = actions[0] else { panic!("{actions:?}") };
+            let [Action::HoldVt, Action::StartGreeter(greeter, _), ..] = actions[..] else { panic!("{actions:?}") };
             let begin = FromGreeter::Begin { attempt: 1, user: "alice".into(), session: id_of_mango(), clean: false };
             actions = seat.on(Event::Greeter(greeter, begin), now);
         }
@@ -670,7 +799,7 @@ fn stopping_leaves_the_sessions_alone() {
 
 #[test]
 fn a_text_greeter_that_always_fails_ends_the_daemon() {
-    let mut world = World::with(Text, rules(), false);
+    let mut world = World::with(Text, rules(), false, Plymouth::Gone);
     for _ in 0..TEXT_TRIES {
         assert_eq!(world.over, None);
         world.end(world.greeter.unwrap().id);
@@ -753,13 +882,9 @@ fn in_the_background_nobody_asks_whether_the_login_screen_is_alive() {
 #[test]
 fn a_login_screen_that_does_not_leave_is_killed() {
     let mut world = World::new(rules(), false);
-    world.calm_down();
+    let id = start_a_session(&mut world);
     let first = world.greeter.unwrap().id;
-    world.begin("alice");
-    let asking = world.worker(|doing| matches!(doing, Doing::Asking(_)));
-    world.work(asking, true);
-    world.work(asking, true);
-    world.say_goodbye();
+    world.work(id, true);
     world.freeze();
     world.calm_down();
     assert_eq!(world.desktops().len(), 1);
@@ -767,6 +892,208 @@ fn a_login_screen_that_does_not_leave_is_killed() {
     assert_ne!(next.id, first);
     // It has done its work before, so the next one is of the same kind.
     assert_eq!(next.kind, Graphical);
+}
+
+/// Types a password and lets the session open, up to the moment when its VT
+/// is in front and it has drawn nothing yet. Returns its worker.
+fn start_a_session(world: &mut World) -> WorkerId {
+    world.calm_down();
+    world.begin("alice");
+    let id = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    world.work(id, true);
+    world.work(id, true);
+    world.say_goodbye();
+    let vt = world.wanted.take().expect("the session is to come to the front");
+    world.come_to_front(vt);
+    assert!(matches!(world.workers[&id].0, Doing::Desktop { drawn: None, .. }));
+    id
+}
+
+#[test]
+fn the_login_screen_stays_until_the_session_has_drawn() {
+    let mut world = World::new(rules(), false);
+    let id = start_a_session(&mut world);
+    let first = world.greeter.unwrap().id;
+    // Far longer than a session has to last that can be seen.
+    world.pass(START_TIMEOUT - Duration::from_secs(1));
+    assert_eq!(world.greeter.unwrap().id, first);
+    assert_eq!(world.workers[&first].0, Doing::Greeter);
+    world.work(id, true);
+    world.pass(SETTLING - Duration::from_millis(1));
+    assert_eq!(world.workers[&first].0, Doing::Greeter, "it may still crash");
+    world.pass(Duration::from_millis(1));
+    assert_eq!(world.workers[&first].0, Doing::Exiting);
+}
+
+#[test]
+fn a_session_that_ends_too_soon_is_explained() {
+    for (draws_after, lasts, is_failure) in [(None, 1, true), (Some(4), 2, true), (Some(1), 3, false)] {
+        let mut world = World::new(rules(), false);
+        let id = start_a_session(&mut world);
+        if let Some(seconds) = draws_after {
+            world.pass(Duration::from_secs(seconds));
+            world.work(id, true);
+        }
+        world.pass(Duration::from_secs(lasts));
+        let seat = &mut world.seat;
+        let vt = world.front;
+        let mut actions = seat.on(Event::Worker(id, FromWorker::Ended { how: "exit status 1".into() }), world.now);
+        assert!(actions.contains(&Action::Activate(LOGIN_VT)), "{actions:?}");
+        actions = seat.on(Event::Front(LOGIN_VT), world.now);
+        let release = Action::TellWorker(id, ToWorker::Release { explain: is_failure });
+        assert!(actions.contains(&release), "after {draws_after:?} and {lasts} s on VT {vt}: {actions:?}");
+        if is_failure {
+            let actions = seat.on(Event::Worker(id, FromWorker::Log(vec!["why".into()])), world.now);
+            let told = |action: &Action| matches!(action, Action::TellGreeter(ToGreeter::Failed { log, .. }) if log == &["why"]);
+            assert!(actions.iter().any(told), "{actions:?}");
+        }
+    }
+}
+
+#[test]
+fn a_session_that_shows_nothing_is_left_but_not_ended() {
+    let mut world = World::new(rules(), false);
+    start_a_session(&mut world);
+    let (vt, greeter) = (world.front, world.greeter.unwrap().id);
+    world.pass(START_TIMEOUT);
+    assert_eq!(world.wanted.take(), Some(LOGIN_VT));
+    world.come_to_front(LOGIN_VT);
+    assert_eq!((world.greeter.unwrap().id, world.greeter.unwrap().showing), (greeter, Showing::Name));
+    assert_eq!(world.desktops(), [(vt, "alice")]);
+    // Logging in again leads back to it, whatever it shows by now.
+    world.log_in("alice");
+    assert_eq!((world.front, world.desktops()), (vt, vec![(vt, "alice")]));
+    world.expect_a_way_on();
+
+    // Somebody who has gone elsewhere stays there.
+    let mut world = World::new(rules(), false);
+    start_a_session(&mut world);
+    world.come_to_front(TEXT_VT);
+    world.pass(START_TIMEOUT);
+    assert_eq!((world.wanted, world.greeter.unwrap().showing), (None, Showing::Name));
+
+    // And who has set no limit waits.
+    let mut world = World::new(Rules { start_timeout: None, ..rules() }, false);
+    start_a_session(&mut world);
+    world.pass(Duration::from_secs(3600));
+    assert_eq!(world.wanted, None);
+}
+
+#[test]
+fn a_login_screen_that_hangs_takes_nobody_away_from_a_session() {
+    for start_timeout in [None, Some(START_TIMEOUT), Some(Duration::from_secs(1))] {
+        let mut world = World::new(Rules { start_timeout, ..rules() }, false);
+        let id = start_a_session(&mut world);
+        world.freeze();
+        // It misses this.
+        world.work(id, true);
+        world.pass(PING_EVERY + ANSWER_LIMIT);
+        assert_eq!(world.wanted, None, "somebody who works was disturbed");
+        world.calm_down();
+        assert_eq!(world.desktops().len(), 1);
+        let saved = world.saved.as_ref().expect("the session counts as working");
+        assert_eq!(saved.last_user.as_deref(), Some("alice"));
+        world.expect_a_way_on();
+    }
+}
+
+#[test]
+fn without_a_login_screen_the_session_starts_at_once() {
+    let mut world = World::new(rules(), false);
+    world.calm_down();
+    world.begin("alice");
+    let id = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    world.work(id, true);
+    world.work(id, true);
+    assert_eq!(world.wanted, None, "it has not said goodbye");
+    world.end(world.greeter.unwrap().id);
+    let vt = world.wanted.expect("nobody has to say goodbye any more");
+    world.calm_down();
+    assert_eq!((world.front, world.desktops()), (vt, vec![(vt, "alice")]));
+    world.expect_a_way_on();
+}
+
+#[test]
+fn the_splash_stays_until_there_is_another_picture() {
+    let mut world = World::with(Graphical, rules(), true, Plymouth::Runs);
+    assert!(world.greeter.is_none(), "the splash still has the screen");
+    world.plymouth_answers();
+    assert_eq!((world.greeter.is_some(), world.plymouth), (true, Plymouth::Holds));
+    world.draw();
+    assert_eq!(world.plymouth, Plymouth::Gone);
+
+    // Without a login screen to draw, until the session has drawn.
+    let mut world = World::with(Graphical, autologin(false), true, Plymouth::Runs);
+    world.plymouth_answers();
+    let id = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    world.work(id, true);
+    world.work(id, true);
+    world.draw();
+    world.say_goodbye();
+    let vt = world.wanted.take().unwrap();
+    world.come_to_front(vt);
+    assert_eq!((world.plymouth, world.greeter.unwrap().drawn), (Plymouth::Holds, false));
+    world.work(id, true);
+    assert_eq!(world.plymouth, Plymouth::Gone);
+    world.calm_down();
+    world.expect_a_way_on();
+
+    // Or until the login screen says why there is no session.
+    let mut world = World::with(Graphical, autologin(false), true, Plymouth::Runs);
+    world.plymouth_answers();
+    let id = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    world.work(id, false);
+    assert_eq!(world.plymouth, Plymouth::Holds);
+    world.draw();
+    assert_eq!(world.plymouth, Plymouth::Gone);
+}
+
+#[test]
+fn the_text_greeter_needs_the_screen_of_the_splash() {
+    let mut world = World::with(Text, rules(), false, Plymouth::Runs);
+    assert!(world.greeter.is_none());
+    world.plymouth_answers();
+    assert!(world.greeter.is_some());
+
+    // Also if it takes over from the graphical one.
+    let mut world = World::with(Graphical, rules(), false, Plymouth::Runs);
+    world.plymouth_answers();
+    for _ in 0..GRAPHICAL_TRIES {
+        assert_eq!(world.plymouth, Plymouth::Holds);
+        world.end(world.greeter.unwrap().id);
+        world.pass(GREETER_PAUSE);
+    }
+    assert!(world.greeter.is_none());
+    world.plymouth_answers();
+    assert_eq!(world.greeter.unwrap().kind, Text);
+}
+
+#[test]
+fn a_splash_that_hangs_is_not_waited_for() {
+    for (kind, is_killed) in [(Graphical, true), (Text, true), (Graphical, false), (Text, false)] {
+        let mut world = World::with(kind, autologin(false), true, Plymouth::Runs);
+        world.pass(SPLASH_LIMIT);
+        assert_eq!((world.plymouth, world.greeter.is_some()), (Plymouth::Gone, false));
+        assert!(world.workers.is_empty(), "nobody can stop that login");
+        if is_killed {
+            world.plymouth_answers();
+        } else {
+            world.pass(SPLASH_LIMIT);
+        }
+        assert_eq!((world.greeter.unwrap().kind, world.workers.len()), (kind, 2));
+    }
+}
+
+#[test]
+fn stopping_ends_the_splash() {
+    let mut world = World::with(Graphical, rules(), false, Plymouth::Runs);
+    world.plymouth_answers();
+    world.may_leave = true;
+    world.tell(Event::Stop);
+    world.end(world.greeter.unwrap().id);
+    assert_eq!((world.plymouth, &world.over), (Plymouth::Gone, &None), "nobody has waited for it");
+    world.plymouth_answers();
+    assert_eq!(world.over, Some(Action::Exit));
 }
 
 /// Something that may happen at any time.
@@ -784,6 +1111,7 @@ enum Surprise {
     Cancel,
     Goodbye,
     Freeze,
+    Splash,
     Reload(bool, bool),
 }
 
@@ -800,6 +1128,7 @@ fn surprise() -> impl Strategy<Value = Surprise> {
         1 => Just(Cancel),
         4 => Just(Goodbye),
         1 => Just(Freeze),
+        1 => Just(Splash),
         1 => any::<(bool, bool)>().prop_map(|(reuse, again)| Reload(reuse, again)),
     ]
 }
@@ -830,6 +1159,7 @@ impl World {
             Surprise::Cancel => self.cancel(),
             Surprise::Goodbye => self.say_goodbye(),
             Surprise::Freeze => self.freeze(),
+            Surprise::Splash => self.plymouth_answers(),
             Surprise::Reload(reuse, again) => self.read_rules_again(Rules { reuse, ..autologin(again) }),
         }
     }
@@ -842,9 +1172,11 @@ proptest! {
     #[test]
     fn whatever_happens_there_is_a_way_on(
         at_boot: bool,
+        has_splash: bool,
         surprises in prop::collection::vec(surprise(), 0..120),
     ) {
-        let mut world = World::new(autologin(true), at_boot);
+        let plymouth = if has_splash { Plymouth::Runs } else { Plymouth::Gone };
+        let mut world = World::with(Graphical, autologin(true), at_boot, plymouth);
         for surprise in &surprises {
             world.surprise(surprise);
         }

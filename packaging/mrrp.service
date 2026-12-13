@@ -1,13 +1,11 @@
 [Unit]
 Description=Mrrp display manager
-Conflicts=getty@tty1.service
-After=getty@tty1.service
 After=systemd-user-sessions.service systemd-logind.service
-# The text greeter needs the console, so the boot splash ends first. Keeping
-# it until the login screen is drawn comes with M4.
-After=plymouth-quit.service
-# Never leave a machine without a way in.
-OnFailure=getty@tty1.service
+# Mrrp ends the boot splash itself, when the login screen has been drawn.
+Conflicts=getty@tty1.service plymouth-quit.service
+After=getty@tty1.service plymouth-quit.service plymouth-start.service
+# Never leave a machine without a way in, or with a splash in front of it.
+OnFailure=getty@tty1.service plymouth-quit.service
 StartLimitIntervalSec=30
 StartLimitBurst=5
 

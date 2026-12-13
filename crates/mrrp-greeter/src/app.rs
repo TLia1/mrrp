@@ -23,6 +23,7 @@ use mrrp_theme::{Fonts, Layout, Request, Theme, View};
 use slint::platform::{duration_until_next_timer_update, set_platform, update_timers_and_animations};
 
 use crate::cards::{self, Watch};
+use crate::cover::Cover;
 use crate::display::Windows;
 use crate::input::{Happening, Input};
 use crate::keyboard::Keyboard;
@@ -48,6 +49,10 @@ const TICK: Duration = Duration::from_millis(8);
 /// When to try again if the kernel says that the screens belong to someone
 /// else, and libseat says nothing.
 const PAUSE: Duration = Duration::from_secs(1);
+
+/// How long the boot splash may stay for a login that needs no password. If
+/// that takes longer, the person wants to know what goes on.
+const QUIET: Duration = Duration::from_secs(5);
 
 /// How long libseat has to explain why an input device stopped working.
 const DOUBT: Duration = Duration::from_millis(50);
@@ -114,7 +119,9 @@ pub fn run(started: Instant) -> io::Result<()> {
         doubt_until: None,
         is_dark: false,
         is_leaving: false,
+        cover: None,
         has_shown: false,
+        quiet_until: None,
         hopes_until: now + CARD_WAIT,
         stale: Stale { cards: true, monitors: false },
         last_input: now,
@@ -152,8 +159,13 @@ struct App {
     is_dark: bool,
     /// The daemon waits for the last frame.
     is_leaving: bool,
+    /// Watches for the first picture of the session that is starting.
+    cover: Option<Cover>,
     /// The daemon knows that there is something to see.
     has_shown: bool,
+    /// Until then the boot splash has the screens, as long as nobody is
+    /// needed here.
+    quiet_until: Option<Instant>,
     /// Until then, the right graphics card may still come.
     hopes_until: Instant,
     stale: Stale,
@@ -184,6 +196,7 @@ impl App {
             self.pass_time(now)?;
             self.take_steps()?;
             self.show(now)?;
+            self.watch_session(now)?;
             // Its answer may have been in what was read since.
             if let Some(change) = self.seat.change()? {
                 self.seat_changed(change)?;
@@ -287,7 +300,14 @@ impl App {
     }
 
     fn may_draw(&self, now: Instant) -> bool {
-        self.is_ours && !self.is_dark && self.paused_until.is_none_or(|until| now >= until)
+        let is_paused = self.paused_until.is_some_and(|until| now < until);
+        self.is_ours && !self.is_dark && !is_paused && !self.is_quiet(now)
+    }
+
+    /// Whether the boot splash is still there, and better than a login screen
+    /// that would flash by.
+    fn is_quiet(&self, now: Instant) -> bool {
+        !self.has_shown && self.quiet_until.is_some_and(|until| now < until) && self.login.needs_nobody()
     }
 
     /// Finds the cards and monitors that have come or gone.
@@ -386,8 +406,10 @@ impl App {
 
     /// When there is something to do even if nothing happens.
     fn deadline(&self, now: Instant) -> Option<Instant> {
-        let mut deadlines = [None; 7];
+        let mut deadlines = [None; 9];
         deadlines[6] = self.doubt_until;
+        deadlines[7] = self.cover.as_ref().and_then(Cover::deadline);
+        deadlines[8] = self.quiet_until.filter(|_| self.is_quiet(now));
         if self.is_ours && !self.is_dark {
             deadlines[0] = self.paused_until;
             deadlines[1] = (!self.screens.has_cards()).then_some(self.hopes_until);
@@ -427,10 +449,47 @@ impl App {
             self.has_shown = true;
             self.get_ready()?;
         }
-        // If the screens are someone else's, nobody will see it anyway.
-        if self.is_leaving && (!self.may_draw(now) || self.screens.are_still()) {
+        if self.is_leaving && self.has_said_goodbye(now) {
             self.is_leaving = false;
+            // What the screens show up to now is not the session's.
+            if let Some(cover) = &mut self.cover {
+                cover.hurry(now);
+            }
+            self.watch_session(now)?;
             self.daemon.send(&FromGreeter::FarewellShown)?;
+        }
+        // The keys that stop an autologin, or go to another VT.
+        if self.input.is_none() && self.is_ours && self.is_quiet(now) && self.login.destination().is_none() {
+            self.open_input()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the session can have the screens.
+    fn has_said_goodbye(&self, now: Instant) -> bool {
+        if self.has_shown {
+            // If they are someone else's, nobody will see it anyway.
+            !self.may_draw(now) || self.screens.are_still()
+        } else {
+            // The splash does that, but without the cards nobody would see
+            // what comes after it.
+            self.is_quiet(now) && self.screens.has_cards()
+        }
+    }
+
+    /// Tells the daemon when the session has drawn something.
+    fn watch_session(&mut self, now: Instant) -> io::Result<()> {
+        let Some(vt) = self.login.destination() else {
+            self.cover = None;
+            return Ok(());
+        };
+        if self.cover.is_none() {
+            self.cover = Some(Cover::new(vt, now)?);
+        }
+        if let Some(cover) = &mut self.cover
+            && cover.look(&self.screens, now)?
+        {
+            self.daemon.send(&FromGreeter::Covered)?;
         }
         Ok(())
     }
@@ -438,7 +497,9 @@ impl App {
     /// The first frame can be seen. Now for what is needed to use it.
     fn get_ready(&mut self) -> io::Result<()> {
         let first_frame = self.started.elapsed().as_millis();
-        self.open_input()?;
+        if self.input.is_none() {
+            self.open_input()?;
+        }
         self.screens.prepare_cursors();
         self.last_input = Instant::now();
         let ready = self.started.elapsed().as_millis();
@@ -512,7 +573,14 @@ impl App {
                 Received::Message(ToGreeter::Conversation { attempt }, descriptor) => {
                     self.meet_worker(attempt, descriptor)?;
                 }
-                Received::Message(message, _) => self.login.daemon(message),
+                Received::Message(message, _) => {
+                    match &message {
+                        ToGreeter::Autologin { splash: true, .. } => self.quiet_until = Some(Instant::now() + QUIET),
+                        ToGreeter::Failed { reason, log } => log!("{reason} ({} lines of its log)", log.len()),
+                        _ => {}
+                    }
+                    self.login.daemon(message);
+                }
                 Received::Nothing => return Ok(true),
             }
         }

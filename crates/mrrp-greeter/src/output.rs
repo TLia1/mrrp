@@ -39,6 +39,8 @@ const CURSOR_PLANE: u32 = 64;
 pub struct Card {
     device: Device,
     node: PathBuf,
+    /// What drives its monitors. These never change.
+    crtcs: Vec<crtc::Handle>,
     /// The largest cursor, and also the only size that all drivers take.
     cursor_plane: (u32, u32),
 }
@@ -55,8 +57,10 @@ impl ControlDevice for Card {}
 impl Card {
     /// Fails for a card that only computes.
     pub fn open(seat: &Seat, node: &Path) -> io::Result<Self> {
-        let mut card = Self { device: seat.open_device(node)?, node: node.to_owned(), cursor_plane: (0, 0) };
-        if card.resource_handles()?.crtcs().is_empty() {
+        let device = seat.open_device(node)?;
+        let mut card = Self { device, node: node.to_owned(), crtcs: Vec::new(), cursor_plane: (0, 0) };
+        card.crtcs = card.resource_handles()?.crtcs().to_vec();
+        if card.crtcs.is_empty() {
             return Err(io::Error::other("it drives no monitors"));
         }
         let size =
@@ -117,6 +121,12 @@ impl Card {
                 position(*crtc).is_some()
             }),
         }
+    }
+
+    /// What is on its monitors, whoever has drawn it. To ask takes no
+    /// rights, so this works while the screen is someone else's.
+    pub fn shown(&self) -> impl Iterator<Item = framebuffer::Handle> {
+        self.crtcs.iter().filter_map(|crtc| self.get_crtc(*crtc).ok()?.framebuffer())
     }
 
     /// The displays that show their new frame since the last call.
@@ -406,6 +416,11 @@ impl Output {
     /// Whether the monitor is still the one this was made for.
     pub fn fits(&self, monitor: &Monitor, crtc: crtc::Handle) -> bool {
         self.connector == monitor.connector && self.crtc == crtc && monitor.modes.contains(&self.mode)
+    }
+
+    /// Whether the picture in this memory is one of its own.
+    pub fn has_drawn(&self, framebuffer: framebuffer::Handle) -> bool {
+        self.buffers.iter().any(|buffer| buffer.framebuffer == framebuffer)
     }
 
     pub fn size(&self) -> (u32, u32) {

@@ -15,6 +15,7 @@ use mrrp_theme::{Choices, Request, Theme, View};
 use slint::SharedString;
 use slint::platform::{PointerEventButton, WindowEvent};
 
+use crate::cover::Shown;
 use crate::cursor;
 use crate::display::{Display, Outcome, Windows};
 use crate::input::Happening;
@@ -85,6 +86,21 @@ impl Screens {
 
     pub fn has_cards(&self) -> bool {
         !self.cards.is_empty()
+    }
+
+    pub fn has_monitors(&self) -> bool {
+        !self.displays.is_empty()
+    }
+
+    /// What is on the monitors that this greeter has not drawn.
+    pub fn pictures_of_others(&self) -> Vec<Shown> {
+        let mut pictures = Vec::new();
+        for (number, card) in &self.cards {
+            let own = self.displays.iter().filter(|display| Rc::ptr_eq(display.output.card(), card));
+            let others = card.shown().filter(|shown| !own.clone().any(|display| display.output.has_drawn(*shown)));
+            pictures.extend(others.map(|shown| (*number, shown.into())));
+        }
+        pictures
     }
 
     /// Opens the cards that are new, and closes those that are not listed.

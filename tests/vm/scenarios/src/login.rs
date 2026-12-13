@@ -3,18 +3,24 @@
 
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::inside;
-use crate::seat::{Seat, USER, asks_for_name, configure_desktop, processes, sessions, wait_for};
+use crate::picture::{DESKTOP, GREETER, Monitor};
+use crate::seat::{USER, configure_desktop, processes, sessions, wait_for};
+use crate::{graphical, inside};
 
 pub fn run() -> Result<()> {
     configure_desktop()?;
-    let seat = Seat::start()?;
+    let monitor = Monitor::start()?;
+    let seat = graphical::start()?;
     the_login_screen_has_few_rights()?;
+    let greeter = graphical::greeter()?;
+    ensure!(monitor.now()?.is_by(GREETER), "the login screen is not what can be seen: {}", monitor.now()?);
 
-    let session = seat.log_in()?;
+    let start = Instant::now();
+    let session = graphical::log_in(&seat)?;
     session.expect(&[
         ("Active", "yes"),
         ("State", "active"),
@@ -45,11 +51,13 @@ pub fn run() -> Result<()> {
     ensure!(!journal.contains(&secret), "the password is in the journal");
 
     // The login screen makes room for a new one when the session has settled.
-    wait_for("the login screen is back in the background", || {
-        Ok(asks_for_name()? && !crate::seat::console_text()?.contains("Starting"))
-    })?;
+    wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
     ensure!(seat.active.get()? == session.vt()?, "the new login screen came to the front");
     println!("ok: a new login screen waits behind the desktop");
+
+    ensure!(monitor.now()?.is_by(DESKTOP), "the desktop is not what can be seen: {}", monitor.now()?);
+    monitor.expect_no_gap(start)?;
+    println!("ok: from the password to the desktop, there was always a picture");
     Ok(())
 }
 
@@ -60,7 +68,7 @@ fn the_login_screen_has_few_rights() -> Result<()> {
     greeter.expect(&[("Name", "mrrp"), ("Class", "user-light"), ("Seat", "seat0"), ("Active", "yes")])?;
     let units = crate::seat::run("systemctl", &["list-units", "--no-legend", "--plain", "user@*.service"])?;
     ensure!(units.trim().is_empty(), "a service manager was started for the login screen: {units}");
-    for id in crate::seat::greeters()? {
+    for id in graphical::greeters()? {
         let status = std::fs::read_to_string(format!("/proc/{id}/status"))?;
         let uids = status.lines().find_map(|line| line.strip_prefix("Uid:")).unwrap_or_default();
         ensure!(uids.split_whitespace().all(|uid| uid != "0"), "the greeter has root's rights: {uids}");
