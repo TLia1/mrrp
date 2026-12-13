@@ -157,7 +157,7 @@ Each pair of processes shares an unnamed socket, so there is nothing on disk to 
 #[derive(Serialize, Deserialize)]
 pub enum FromGreeter {
     FirstFrame,                                  // the boot splash may end
-    Begin { user: String, session: SessionId },  // open a PAM conversation
+    Begin { attempt: u32, user: String, session: SessionId }, // open a PAM conversation
     Cancel,                                      // the daemon kills that worker
     FarewellShown,                               // the last frame is on screen
     Covered,                                     // the session has drawn its first frame
@@ -168,7 +168,8 @@ pub enum FromGreeter {
 /// Daemon to greeter.
 #[derive(Serialize, Deserialize)]
 pub enum ToGreeter {
-    Conversation,                                // carries the socket to the worker
+    Hello { version: u32 },                      // the first message
+    Conversation { attempt: u32 },               // carries the socket to the worker
     Starting { session: String },                // accepted: play the farewell
     Failed { reason: String, log: Vec<String> }, // the session died: say why
     Ping,                                        // every 5 s while a login screen is shown
@@ -185,6 +186,10 @@ pub enum Prompt {
     Denied { retry_after_ms: u32 },
 }
 ```
+
+The greeter numbers its attempts. A `Conversation` may still be on its way when the user has already gone back to the name, and the number tells it apart from the next one.
+
+These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered`, `Power`, `Ping` and `Alive` do not exist in M1.
 
 A session is named by its id, never by a command. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
 
@@ -263,7 +268,7 @@ mrrp/
 | Crate | Main dependencies |
 | --- | --- |
 | `mrrp-core` | `serde`, `toml`, `postcard`, `zeroize` |
-| `mrrp-sys` | `libc`, `rustix`, and the system's libpam |
+| `mrrp-sys` | `libc`, `rustix`, `zeroize`, and the system's libpam |
 | `mrrpd` | `mrrp-core`, `mrrp-sys`, nothing else |
 | `mrrp-theme` | `slint-interpreter`, `image` |
 | `mrrp-greeter` | `mrrp-theme`, `drm`, `input`, `xkbcommon`, `libseat`, `udev`, `xcursor`, `landlock` |
@@ -514,7 +519,7 @@ session     required    pam_systemd.so class=user-light
 
 - The array of replies is allocated with `calloc` and each answer with `malloc`, because PAM frees them.
 - The conversation data must not move while the transaction lives, so it is boxed.
-- A panic must not unwind into C. `panic = "abort"` settles that in release builds, and `catch_unwind` does in tests.
+- A panic must not unwind into C. The callbacks are `extern "C"` functions, in which Rust turns a panic into an abort. That is also the right end for an attempt: a worker that is gone leaves no record in `pam_faillock`.
 - Answers use `Zeroizing`, and the worker sets `PR_SET_DUMPABLE` to 0 before the first question, so a crash cannot write a password to disk.
 
 ### Several methods at once
@@ -529,7 +534,7 @@ The worker turns an accepted password into a running session, and is the only Mr
 
 | Step | What | Why here |
 | --- | --- | --- |
-| 1 | Block `SIGCHLD`, `SIGTERM` and two real-time signals, and read them from a `signalfd` | Nothing may arrive before there is someone to answer |
+| 1 | Block `SIGCHLD`, `SIGTERM`, `SIGHUP` and two real-time signals, and read them from a `signalfd` | Nothing may arrive before there is someone to answer |
 | 2 | Authenticate, check the account | |
 | 3 | Receive a free VT number from the daemon (`VT_OPENQRY`) and open `/dev/ttyN` | An open VT counts as busy, so logind starts no getty on it |
 | 4 | Clear it, hide the text cursor, then `KD_GRAPHICS` and `VT_PROCESS` | No text is ever drawn, and the kernel asks this process before switching away |
@@ -540,6 +545,8 @@ The worker turns an accepted password into a running session, and is the only Mr
 | 9 | Fork. The child becomes a session leader with the VT as its terminal, drops to the user, checks that it cannot go back, resets its signal mask and runs `mrrp-exec` | |
 | 10 | Wipe the conversation, call `malloc_trim(0)`, sleep in `poll` | From here on the worker only waits |
 
+The signals of step 1 stay blocked in everything the worker forks, and a PAM module may start a program of its own. `gnome-keyring-daemon` came up with `SIGTERM` blocked and held up the shutdown until systemd killed it *(VM)*. A `pthread_atfork` handler therefore resets the signals in every child.
+
 The compositor takes the VT over through logind shortly after it starts. Until then the worker answers the kernel's questions, so Ctrl+Alt+F1 works even while a desktop is starting or stuck.
 
 The child's output goes to the journal under the name `mrrp-session`. `journalctl -t mrrp-session` replaces the log file that other display managers leave in the home folder.
@@ -549,9 +556,13 @@ The child's output goes to the journal under the name `mrrp-session`. `journalct
 1. The session's first process exits. The worker reports the status to the daemon at once.
 2. The kernel has hung up the terminal, so every call on the old descriptor fails with `EIO`. The worker opens `/dev/ttyN` again and puts it back into `KD_GRAPHICS` and `VT_PROCESS`.
 3. It stays alive to answer the kernel when the daemon switches away.
-4. Once the VT is in the background, it sets `KD_TEXT` and `VT_AUTO`, closes the PAM session, and exits.
+4. Once the VT is in the background, it sets `KD_TEXT` and `VT_AUTO`, closes the PAM session, and exits. After a short session it also sends the last lines of the log, just before it exits.
 
 logind also resets the VT when the session ends, at nearly the same moment. Whoever comes last wins, and a switch requested in between can be lost. The daemon simply asks again, as the next section describes.
+
+The two can also take turns and leave the VT in graphics mode with automatic switching, in which the kernel refuses every switch. The worker looks for that every 20 ms until it is released, and takes the VT again.
+
+logind may go on listing the session as `closing`. That is not Mrrp's doing: `gnome-keyring-daemon`, started by its PAM module, does not end with the session.
 
 ### X11 sessions
 
@@ -1356,11 +1367,11 @@ qemu-system-x86_64 -name Mrrp -nodefaults -no-user-config -no-reboot \
 ```
 
 - `cargo xtask vm` uses `target/vm` itself, and `-display gtk` for the window. With `--shell`, the serial port is on the terminal (`-serial mon:stdio`).
-- `systemd.wants=` chooses what the VM is for: a scenario, the root shell, or a text login on VT 1.
-- `share` holds the `/etc` skeleton and the new binaries, and `out` receives logs: `journal.log` when a shell or a scenario ends, and from a scenario also `scenario.log` and `result`.
+- `systemd.wants=` chooses what the VM is for: a scenario, the root shell, or Mrrp on VT 1.
+- `share` holds the `/etc` skeleton, with the files from `packaging/` in it, and the new binaries, and `out` receives logs: `journal.log` when a shell or a scenario ends, and from a scenario also `scenario.log` and `result`.
 - If an update has removed the running kernel's files, the newest installed kernel is booted.
 - The initramfs contains one static Rust program and four kernel modules (`netfs`, `9pnet`, `9pnet_virtio`, `9p`). A module that is built into the kernel is left out.
-- Keys are typed with QMP's `send-key`. It sends key positions, so the guest's keyboard layout matters.
+- Scenarios type on a keyboard that they create inside the VM with `uinput`, so they can time what follows a key. It sends key positions, so the guest's keyboard layout matters. QMP's `send-key` does the same from outside.
 - Pictures come from QMP's `screendump`, which works with `virtio-vga` but writes no file with `virtio-vga-gl`. That one is therefore only used with `--gpu`, with `-display egl-headless,rendernode=/dev/dri/renderD128` when there is no window.
 
 ### Packaging
@@ -1379,7 +1390,7 @@ The package is called `mrrp` and installs:
 
 `mrrp-preview` is a separate package, because it needs a desktop's libraries. On Arch, the dependencies are `pam`, `systemd`, `seatd` (for libseat), `libinput`, `libxkbcommon` and `fontconfig`.
 
-This unit was tested in the VM with the prototype daemon:
+This unit was tested in the VM with the prototype daemon. `packaging/mrrp.service` grows towards it: what concerns Plymouth comes with M4, and the descriptor store with M6.
 
 ```ini
 [Unit]
@@ -1561,7 +1572,10 @@ A complete login without any graphics: password, PAM, logind session, VT switch,
 - Start the daemon as a service, never from a terminal. In a terminal it belongs to your session, and logind refuses to open another one for it.
 - After dropping to the user, check that `setuid(0)` fails, and stop if it does not.
 - Every descriptor needs close-on-exec. A leaked worker socket would hand the user a line to the daemon.
-- Unblock all signals in the child before `exec`, or the desktop starts with them blocked.
+- Unblock all signals in the child before `exec`, or the desktop starts with them blocked. The same goes for what PAM modules fork.
+- Write each line of the log in one piece. The daemon and its workers share a stream to the journal, and journald cuts a line where another process goes on.
+- When a session is terminated, systemd sends its processes `SIGHUP` as well as `SIGTERM`. A worker that blocks only the second dies before it has closed the session.
+- Mango changes `XDG_CURRENT_DESKTOP` for the programs it starts. To see what Mrrp has set, read Mango's own `/proc/PID/environ`.
 
 ### M2 · Configuration, users and sessions
 
@@ -1711,7 +1725,19 @@ This starts the development build as a system service with its login screen on V
 sudo systemd-run --unit=mrrp-dev --service-type=notify --property=KeyringMode=inherit --property=FileDescriptorStoreMax=64 "$PWD/target/release/mrrpd" --vt 8
 ```
 
-With `--vt`, the daemon leaves VT 1 and Plymouth alone. The PAM files and the `mrrp` user must be installed first.
+With `--vt`, the daemon leaves VT 1 and Plymouth alone. `sudo systemctl stop mrrp-dev` ends it. The program, the PAM files and the `mrrp` user must be there first:
+
+```bash
+cargo build --release --package mrrpd
+```
+
+```bash
+sudo install -m644 -t /etc/pam.d packaging/pam.d/mrrp packaging/pam.d/mrrp-greeter
+```
+
+```bash
+sudo systemd-sysusers "$PWD/packaging/sysusers.d/mrrp.conf" && sudo systemd-tmpfiles --create "$PWD/packaging/tmpfiles.d/mrrp.conf"
+```
 
 Log in there as a second user. Your own user already has a session, so Mrrp would only switch back to it:
 

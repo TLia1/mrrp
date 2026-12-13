@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+mrrp-core.workspace = true
+mrrp-sys.workspace = true
+
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "mrrp-sys"
-description = "Mrrp's system interfaces: virtual terminals, signals, and later PAM"
+description = "Mrrp's system interfaces: PAM, virtual terminals, signals, sockets and processes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,7 +9,8 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
-rustix = { workspace = true, features = ["event"] }
+rustix = { workspace = true, features = ["event", "net", "process", "stdio", "termios", "thread"] }
+zeroize.workspace = true
 
 [lints]
 workspace = true

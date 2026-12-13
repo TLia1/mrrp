@@ -1,9 +1,20 @@
 //! The programs `cargo xtask test` runs in the VM, as root, one per boot.
 //! What a scenario prints ends up on the host's terminal.
 
-#![forbid(unsafe_code)]
+// Only `keyboard` needs any: the kernel has no other interface for that.
+#![deny(unsafe_code)]
 
+mod abandon;
+mod broken_service;
+mod exit_at_once;
+mod inside;
+#[allow(unsafe_code)]
+mod keyboard;
+mod login;
+mod logout;
 mod lost_switch;
+mod seat;
+mod wrong_password;
 
 use std::process::ExitCode;
 
@@ -15,6 +26,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
+            // Whoever is still there, for the reader to wonder why.
+            if let Ok(sessions) = seat::run("systemctl", &["status", "--no-pager", "--lines=0", "session-*.scope"]) {
+                eprintln!("{sessions}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -24,6 +39,14 @@ fn main() -> ExitCode {
 fn run(name: &str) -> Result<()> {
     match name {
         "lost-switch" => lost_switch::run(),
+        "login" => login::run(),
+        "wrong-password" => wrong_password::run(),
+        "abandon" => abandon::run(),
+        "exit-at-once" => exit_at_once::run(),
+        "logout" => logout::run(),
+        "broken-service" => broken_service::run(),
+        // What the desktop starts in those that have one.
+        inside::NAME => inside::run(),
         _ => bail!("no scenario is called {name:?}"),
     }
 }

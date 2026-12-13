@@ -2,6 +2,9 @@
 //! configuration, session files, the messages between processes, and the
 //! state machine that decides for a seat.
 //!
-//! Empty until M1, which adds the messages (docs/DESIGN.md, Implementation steps).
+//! The messages are here. The rest comes with M2 (docs/DESIGN.md,
+//! Implementation steps).
 
 #![forbid(unsafe_code)]
+
+pub mod message;

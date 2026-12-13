@@ -55,7 +55,7 @@ pub fn run(args: &VmArgs) -> Result<()> {
     let window = args.window || !args.shell;
     let mut units = Vec::new();
     if window {
-        units.push("getty@tty1.service".to_owned());
+        units.push("mrrp.service".to_owned());
     }
     if args.shell {
         units.push("mrrp-vm-shell.service".to_owned());
@@ -170,11 +170,26 @@ impl Vm {
     }
 }
 
-/// `share/etc`, the skeleton with what must fit the host's `/usr`, and
-/// `share/bin`, the programs under test.
+/// What the package installs, and where it goes in the VM: `/usr` is the
+/// host's, but all of these have a place in `/etc` too.
+const PACKAGING: &[(&str, &str)] = &[
+    ("mrrp.service", "systemd/system/mrrp.service"),
+    ("pam.d/mrrp", "pam.d/mrrp"),
+    ("pam.d/mrrp-greeter", "pam.d/mrrp-greeter"),
+    ("sysusers.d/mrrp.conf", "sysusers.d/mrrp.conf"),
+    ("tmpfiles.d/mrrp.conf", "tmpfiles.d/mrrp.conf"),
+];
+
+/// `share/etc`, the skeleton with the package's files and what must fit the
+/// host's `/usr`, and `share/bin`, the programs under test.
 fn lay_out_share(share: &Path) -> Result<()> {
     let etc = share.join("etc");
     copy_tree(&root().join("tests/vm/etc"), &etc)?;
+    for (from, to) in PACKAGING {
+        let (from, to) = (root().join("packaging").join(from), etc.join(to));
+        fs::create_dir_all(to.parent().expect("a file in /etc"))?;
+        fs::copy(&from, to).with_context(|| format!("copying {}", from.display()))?;
+    }
     fs::copy("/etc/ld.so.cache", etc.join("ld.so.cache")).context("copying /etc/ld.so.cache")?;
     // Newer than /usr: skips rebuilding caches that would come out the same.
     fs::write(etc.join(".updated"), "")?;
@@ -185,6 +200,9 @@ fn lay_out_share(share: &Path) -> Result<()> {
 
     let bin = share.join("bin");
     fs::create_dir(&bin)?;
+    // As it is installed: optimised, and with panic = "abort".
+    cargo(&["build", "--quiet", "--release", "--package", "mrrpd"])?;
+    fs::copy(target_dir().join("release/mrrpd"), bin.join("mrrpd")).context("copying mrrpd")?;
     cargo(&["build", "--quiet", "--package", "mrrp-scenarios"])?;
     fs::copy(target_dir().join("debug/mrrp-scenarios"), bin.join("mrrp-scenarios")).context("copying the scenarios")?;
     Ok(())

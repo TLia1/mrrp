@@ -8,8 +8,8 @@
 use std::ffi::{c_int, c_ulong};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,12 @@ use rustix::event::PollFlags;
 
 // linux/vt.h and linux/kd.h. They have had these values since the beginning.
 const VT_OPENQRY: c_ulong = 0x5600;
+const VT_GETMODE: c_ulong = 0x5601;
 const VT_SETMODE: c_ulong = 0x5602;
 const VT_RELDISP: c_ulong = 0x5605;
 const VT_ACTIVATE: c_ulong = 0x5606;
 const KDSETMODE: c_ulong = 0x4B3A;
+const KDGETMODE: c_ulong = 0x4B3B;
 
 const VT_AUTO: u8 = 0;
 const VT_PROCESS: u8 = 1;
@@ -29,7 +31,7 @@ const KD_TEXT: c_int = 0;
 const KD_GRAPHICS: c_int = 1;
 
 /// How long a requested switch may take before it is requested again.
-const ASK_AGAIN: Duration = Duration::from_millis(50);
+pub const ASK_AGAIN: Duration = Duration::from_millis(50);
 
 /// `struct vt_mode`.
 #[repr(C)]
@@ -91,6 +93,11 @@ impl Vt {
         Self::open(0)
     }
 
+    /// Another descriptor of the same VT, for a program's input or output.
+    pub fn try_clone(&self) -> io::Result<OwnedFd> {
+        self.file.as_fd().try_clone_to_owned()
+    }
+
     /// The N of `/dev/ttyN`.
     pub fn number(&self) -> u32 {
         self.number
@@ -124,6 +131,34 @@ impl Vt {
         };
         // SAFETY: VT_SETMODE reads one `struct vt_mode`, whose layout `VtMode` has.
         check(unsafe { libc::ioctl(self.file.as_raw_fd(), VT_SETMODE, &raw const mode) })
+    }
+
+    /// What this VT shows.
+    pub fn display(&self) -> io::Result<Display> {
+        let mut mode: c_int = KD_TEXT;
+        // SAFETY: KDGETMODE writes one int, which `mode` has room for.
+        check(unsafe { libc::ioctl(self.file.as_raw_fd(), KDGETMODE, &raw mut mode) })?;
+        Ok(if mode == KD_TEXT { Display::Text } else { Display::Graphics })
+    }
+
+    /// Whether the kernel switches away from this VT without asking a
+    /// process. With [`Display::Graphics`] that means: it does not switch at all.
+    pub fn switches_by_itself(&self) -> io::Result<bool> {
+        let mut mode = VtMode { mode: VT_AUTO, waitv: 0, relsig: 0, acqsig: 0, frsig: 0 };
+        // SAFETY: VT_GETMODE writes one `struct vt_mode`, whose layout `VtMode` has.
+        check(unsafe { libc::ioctl(self.file.as_raw_fd(), VT_GETMODE, &raw mut mode) })?;
+        Ok(mode.mode == VT_AUTO)
+    }
+
+    /// Empties the text console, with what was scrolled out of it, and hides
+    /// its cursor.
+    pub fn blank(&self) -> io::Result<()> {
+        (&self.file).write_all(b"\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
+    }
+
+    /// Empties the text console and resets it, cursor included.
+    pub fn reset_text(&self) -> io::Result<()> {
+        (&self.file).write_all(b"\x1bc\x1b[3J")
     }
 
     /// Asks the kernel to bring a VT to the front, and returns before it has.

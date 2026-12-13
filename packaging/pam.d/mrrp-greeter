@@ -1,0 +1,9 @@
+#%PAM-1.0
+# Logs the login screen's user in without a password. Only root can start it.
+auth        required    pam_permit.so
+account     required    pam_permit.so
+password    required    pam_deny.so
+session     optional    pam_loginuid.so
+# user-light: no `systemd --user` for the login screen. Needs systemd 258,
+# older ones use class=greeter.
+session     required    pam_systemd.so class=user-light

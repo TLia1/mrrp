@@ -7,7 +7,23 @@ use crate::cargo_command;
 
 /// Everything that may end up in `mrrpd`. Adding a line is a decision
 /// about the size of the daemon and about who is trusted with root.
-const ALLOWED: &[&str] = &["mrrpd", "mrrp-core", "mrrp-sys", "bitflags", "libc", "linux-raw-sys", "rustix"];
+const ALLOWED: &[&str] = &[
+    "mrrpd",
+    "mrrp-core",
+    "mrrp-sys",
+    // System calls.
+    "bitflags",
+    "libc",
+    "linux-raw-sys",
+    "rustix",
+    // The messages. `cobs` and `thiserror` come with `postcard`.
+    "cobs",
+    "postcard",
+    "serde",
+    "serde_core",
+    "thiserror",
+    "zeroize",
+];
 
 pub fn check() -> Result<()> {
     // Only what is linked in: no build scripts, tests or procedural macros.

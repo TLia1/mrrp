@@ -9,6 +9,21 @@ use std::time::Instant;
 
 use rustix::event::PollFlags;
 
+/// `SIGTERM`.
+pub const TERMINATE: c_int = libc::SIGTERM;
+/// `SIGHUP`. systemd sends it along with `SIGTERM` when it ends a session.
+pub const HANG_UP: c_int = libc::SIGHUP;
+/// `SIGINT`.
+pub const INTERRUPT: c_int = libc::SIGINT;
+/// `SIGCHLD`.
+pub const CHILD: c_int = libc::SIGCHLD;
+
+/// The two that a VT's owner uses for [`Switching::Process`](crate::vt::Switching),
+/// `release` and `acquire`. Real-time signals, so nothing else sends them.
+pub fn for_vt() -> (c_int, c_int) {
+    (libc::SIGRTMIN(), libc::SIGRTMIN() + 1)
+}
+
 /// A `signalfd(2)` for a set of signals.
 #[derive(Debug)]
 pub struct Signals {
@@ -50,6 +65,58 @@ impl Signals {
         let [a, b, c, d, ..] = info;
         c_int::try_from(u32::from_ne_bytes([a, b, c, d])).map(Some).map_err(io::Error::other)
     }
+}
+
+/// From now on, whatever this process forks starts with [`reset`] signals.
+///
+/// A PAM module may start a program of its own, such as the GNOME keyring's
+/// daemon. With the worker's signals blocked, that would never hear of a
+/// `SIGTERM`, and hold up every shutdown.
+pub fn reset_in_children() -> io::Result<()> {
+    extern "C" fn in_child() {
+        // There is nobody to tell in the middle of someone else's fork.
+        let _ = reset();
+    }
+    // SAFETY: the function only makes calls that are allowed after a fork.
+    match unsafe { libc::pthread_atfork(None, None, Some(in_child)) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// Gives a child the signals a program expects at its start: none blocked,
+/// and `SIGPIPE`, which Rust's runtime ignores, back to ending the process.
+pub(crate) fn reset() -> io::Result<()> {
+    // SAFETY: the default action runs no code of this process.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    let none = set_of(&[])?;
+    // SAFETY: `none` is initialised, and a null old set is allowed.
+    match unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut()) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// `SIGSEGV` for 11: those that a program dies of.
+pub(crate) fn name(signal: c_int) -> Option<&'static str> {
+    Some(match signal {
+        libc::SIGHUP => "SIGHUP",
+        libc::SIGINT => "SIGINT",
+        libc::SIGQUIT => "SIGQUIT",
+        libc::SIGILL => "SIGILL",
+        libc::SIGTRAP => "SIGTRAP",
+        libc::SIGABRT => "SIGABRT",
+        libc::SIGBUS => "SIGBUS",
+        libc::SIGFPE => "SIGFPE",
+        libc::SIGKILL => "SIGKILL",
+        libc::SIGSEGV => "SIGSEGV",
+        libc::SIGPIPE => "SIGPIPE",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGSYS => "SIGSYS",
+        _ => return None,
+    })
 }
 
 impl AsFd for Signals {

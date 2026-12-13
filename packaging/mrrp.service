@@ -1,0 +1,28 @@
+[Unit]
+Description=Mrrp display manager
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+After=systemd-user-sessions.service systemd-logind.service
+# The text greeter needs the console, so the boot splash ends first. Keeping
+# it until the login screen is drawn comes with M4.
+After=plymouth-quit.service
+# Never leave a machine without a way in.
+OnFailure=getty@tty1.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/mrrp/mrrpd
+Restart=always
+RestartSec=0
+# Restart without passing through "failed", so OnFailure= fires only when Mrrp gives up.
+RestartMode=direct
+KillMode=mixed
+# For pam_systemd_loadkey and autologin on encrypted disks.
+KeyringMode=inherit
+# No NoNewPrivileges=, ProtectSystem=, PrivateTmp= or SystemCallFilter= here:
+# every session is forked from this service and would inherit them.
+
+[Install]
+Alias=display-manager.service
