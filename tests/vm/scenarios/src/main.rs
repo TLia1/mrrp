@@ -1,0 +1,29 @@
+//! The programs `cargo xtask test` runs in the VM, as root, one per boot.
+//! What a scenario prints ends up on the host's terminal.
+
+#![forbid(unsafe_code)]
+
+mod lost_switch;
+
+use std::process::ExitCode;
+
+use anyhow::{Result, bail};
+
+fn main() -> ExitCode {
+    let name = std::env::args().nth(1).unwrap_or_default();
+    match run(&name) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `ALL` in `xtask/src/scenarios.rs` lists the same names.
+fn run(name: &str) -> Result<()> {
+    match name {
+        "lost-switch" => lost_switch::run(),
+        _ => bail!("no scenario is called {name:?}"),
+    }
+}

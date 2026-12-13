@@ -1,0 +1,5 @@
+# Login shells in the test VM.
+export PATH=/usr/local/bin:/usr/bin:/share/bin
+if [[ $- == *i* ]]; then
+    PS1='[\u@\h \w]\$ '
+fi

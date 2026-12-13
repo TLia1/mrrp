@@ -1,0 +1,17 @@
+[Unit]
+Description=Mrrp test scenario %i (cargo xtask test)
+After=systemd-user-sessions.service systemd-logind.service dbus.service
+# The VM is done when the scenario is. Nothing in it is worth a clean shutdown.
+SuccessAction=poweroff-force
+FailureAction=poweroff-force
+
+[Service]
+Type=exec
+ExecStart=/share/bin/mrrp-scenarios %i
+# The host reads the result last, so it is written last.
+ExecStopPost=/usr/bin/sh -c 'journalctl --boot --output=short-monotonic > /out/journal.log'
+ExecStopPost=/usr/bin/sh -c 'echo "$SERVICE_RESULT" > /out/result'
+StandardOutput=append:/out/scenario.log
+StandardError=inherit
+TimeoutStartSec=10
+RuntimeMaxSec=60

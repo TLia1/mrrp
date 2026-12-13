@@ -1,0 +1,11 @@
+[package]
+name = "mrrp-dbus"
+description = "org.freedesktop.DisplayManager for Mrrp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

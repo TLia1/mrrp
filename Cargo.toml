@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tests/vm/init", "tests/vm/scenarios", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+mrrp-sys = { path = "crates/mrrp-sys" }
+anyhow = "1.0.105"
+libc = "0.2.191"
+rustix = { version = "1.1.6", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# Every `unsafe` block carries a `// SAFETY:` comment (DESIGN.md, Repository layout).
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+
+# The resident daemon and worker: small, no unwinding.
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+strip = true

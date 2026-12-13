@@ -1,0 +1,20 @@
+[Unit]
+Description=Root shell on the serial port (cargo xtask vm --shell)
+After=systemd-user-sessions.service systemd-logind.service dbus.service
+# Leaving the shell ends the VM. Nothing in it is worth a clean shutdown.
+SuccessAction=poweroff-force
+
+[Service]
+User=root
+WorkingDirectory=~
+# The shell ends with the status of its last command. `-` makes any status a
+# success: systemd waits 5 s before it powers off for a failure.
+ExecStart=-/usr/bin/bash --login
+ExecStopPost=/usr/bin/sh -c 'journalctl --boot --output=short-monotonic > /out/journal.log'
+StandardInput=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+# As in a getty, so that the shell's children get SIGHUP too.
+KillSignal=SIGHUP
+SendSIGKILL=yes
+TimeoutStopSec=2
