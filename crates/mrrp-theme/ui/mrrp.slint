@@ -1,0 +1,61 @@
+// What a theme can know and ask for (docs/DESIGN.md, "The @mrrp interface").
+// Mrrp sets it on every monitor's copy of the theme.
+
+export enum Phase {
+    // Nothing is asked: there is nobody to log in, or nothing to start.
+    idle,
+    // The answer is being checked.
+    busy,
+    // An answer is wanted. It can be typed before the question is there.
+    prompt,
+    // Accepted. The session takes over when the last animation has ended.
+    starting,
+    // As `prompt`, and `message` says what went wrong.
+    failed,
+}
+
+export struct User {
+    name: string,
+    label: string,
+    initial: string,
+}
+
+export struct Session {
+    id: string,
+    label: string,
+    kind: string,
+}
+
+export struct Layout {
+    id: string,
+    label: string,
+}
+
+export global Mrrp {
+    in property <[User]> users;
+    in property <[Session]> sessions;
+    in property <[Layout]> layouts;
+    in-out property <int> user: 0;
+    in-out property <int> session: 0;
+    in property <int> layout: 0;
+
+    in property <Phase> phase: idle;
+    in property <string> prompt: "Password";    // PAM's question, whatever it is
+    in property <bool> prompt-secret: true;
+    in property <string> message;               // errors and information from PAM
+    in property <string> notice;                // what is wrong with the configuration
+    in property <bool> caps-lock;
+    in property <string> time;
+    in property <string> date;
+    in property <string> hostname;
+
+    // A session has just failed: it can be tried without what the user's
+    // shell sets.
+    in property <bool> can-start-clean;
+    in-out property <bool> clean;
+
+    callback select-user(index: int);
+    callback submit(answer: string);
+    callback cancel();
+    callback next-layout();
+}

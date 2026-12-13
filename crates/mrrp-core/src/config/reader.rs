@@ -57,6 +57,15 @@ impl Problem {
     }
 }
 
+/// The worst of what is wrong, in one line. None if nothing is.
+pub fn summary(problems: &[Problem]) -> Option<String> {
+    let worst = problems.iter().find(|problem| problem.severity == Severity::Error).or(problems.first())?;
+    Some(match problems.len() - 1 {
+        0 => worst.to_string(),
+        more => format!("{worst} (and {more} more, see \"mrrp check\")"),
+    })
+}
+
 /// One file that is being read.
 pub(super) struct Source<'a> {
     pub file: &'a Path,

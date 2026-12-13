@@ -21,7 +21,7 @@ use crate::session::SessionId;
 use crate::state::State;
 
 /// The first message on a socket carries it.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The longest encoded message.
 pub const MAX_LEN: usize = 4096;
@@ -61,7 +61,7 @@ impl std::error::Error for Malformed {}
 /// Greeter to daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FromGreeter {
-    /// The login screen can be seen and used.
+    /// The login screen can be seen and used, on every monitor there is.
     FirstFrame,
     /// Open a PAM conversation. Ends the one before. `attempt` is different
     /// each time, and comes back in [`ToGreeter::Conversation`]. `clean`
@@ -73,6 +73,8 @@ pub enum FromGreeter {
     Cancel,
     /// The last frame is on screen: the session may take over.
     FarewellShown,
+    /// The answer to [`ToGreeter::Ping`].
+    Alive,
 }
 
 /// Daemon to greeter.
@@ -93,6 +95,9 @@ pub enum ToGreeter {
     /// This user is being logged in without a password. [`Self::Starting`]
     /// or [`Self::Failed`] follows, unless [`FromGreeter::Cancel`] is faster.
     Autologin { user: String },
+    /// Wants [`FromGreeter::Alive`]. A greeter that hangs also keeps the
+    /// keys that switch VTs to itself, so it is not left alone with them.
+    Ping,
 }
 
 /// Worker to greeter, on their own socket.
@@ -129,6 +134,8 @@ pub enum ToWorker {
     /// back, close the session and end. Instead of [`Self::OpenSession`]:
     /// no other session is needed.
     Release,
+    /// The login screen does not answer, or does not go: kill it.
+    KillGreeter,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,9 +143,18 @@ pub enum Job {
     /// Ask for a password, then run the user's session.
     Login(Login),
     /// Run the login screen on this VT.
-    Greeter { vt: u32 },
+    Greeter { vt: u32, kind: GreeterKind },
     /// Run the user's session without asking for a password.
     Autologin(Login),
+}
+
+/// Which login screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GreeterKind {
+    /// `mrrp-greeter`, which draws a theme.
+    Graphical,
+    /// `mrrpd text-greeter`, which needs no more than a console.
+    Text,
 }
 
 /// Who wants in, and what the configuration says about it.
@@ -245,7 +261,7 @@ mod tests {
         there_and_back(&ToGreeter::Failed { reason: "no".into(), log: vec!["a".into(), String::new()] });
         there_and_back(&Prompt::Denied { retry_after_ms: 2000 });
         there_and_back(&Answer(Zeroizing::new("pass word".to_owned()).into()));
-        there_and_back(&ToWorker::Start { version: VERSION, job: Job::Greeter { vt: 1 } });
+        there_and_back(&ToWorker::Start { version: VERSION, job: Job::Greeter { vt: 1, kind: GreeterKind::Text } });
         there_and_back(&FromWorker::Ended { how: "exit status 0".into() });
         let running = Some(Running { id: "c2".into(), vt: 3 });
         there_and_back(&FromWorker::Accepted { user: "älice".into(), session: session("mango"), running });

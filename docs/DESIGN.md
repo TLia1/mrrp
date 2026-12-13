@@ -97,7 +97,7 @@ The risky parts of this design were built as throwaway prototypes before this do
 | Does the Plymouth splash stay until the login screen? | Yes, with no gap | VM |
 | Why did SDDM leave a black screen on 13 December? | Reproduced and explained, see [Why logins can go black](#why-logins-can-go-black) | VM |
 
-Not tried yet: drawing on your real GPUs, several monitors, hotplug, suspend, autologin, X11 sessions and fingerprint readers. [Risks and open questions](#risks-and-open-questions) lists what each could break.
+Not tried yet: drawing on your real GPUs, X11 sessions and fingerprint readers. Several monitors, hotplug and suspend work with the VM's virtual hardware since M3, which says little about real drivers. [Risks and open questions](#risks-and-open-questions) lists what each could break.
 
 ## Architecture
 
@@ -190,7 +190,7 @@ pub enum Prompt {
 
 The greeter numbers its attempts. A `Conversation` may still be on its way when the user has already gone back to the name, and the number tells it apart from the next one.
 
-These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered`, `Power`, `Ping` and `Alive` do not exist yet.
+These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered` and `Power` do not exist yet.
 
 A session is named by its id, never by a command. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
 
@@ -274,7 +274,7 @@ mrrp/
 | `mrrp-core` | `serde`, `toml`, `postcard`, `zeroize`; `proptest` for its tests |
 | `mrrp-sys` | `libc`, `rustix`, `zeroize`, and the system's libpam |
 | `mrrpd` | `mrrp-core`, `mrrp-sys`, nothing else |
-| `mrrp-theme` | `slint-interpreter`, `image` |
+| `mrrp-theme` | `slint`, `slint-interpreter`, `image` |
 | `mrrp-greeter` | `mrrp-theme`, `drm`, `input`, `xkbcommon`, `libseat`, `udev`, `xcursor`, `landlock` |
 | `mrrp-preview` | `mrrp-theme`, `slint` with its winit backend |
 | `mrrp-cli` | `mrrp-core`, `clap` |
@@ -282,9 +282,9 @@ mrrp/
 
 Build rules that matter from day one:
 
-- `mrrp-core` has `#![forbid(unsafe_code)]`. In `mrrp-sys`, every `unsafe` block carries a `// SAFETY:` comment, enforced by Clippy's `undocumented_unsafe_blocks`, and `unsafe_op_in_unsafe_fn` is denied everywhere. `cargo xtask lint`, which CI runs, turns every warning into an error.
+- `mrrp-core` has `#![forbid(unsafe_code)]`. In `mrrp-sys`, every `unsafe` block carries a `// SAFETY:` comment, enforced by Clippy's `undocumented_unsafe_blocks`, and `unsafe_op_in_unsafe_fn` is denied everywhere. The greeter has a single one, in `seat.rs`, because libseat hands out descriptors as plain numbers. `cargo xtask lint`, which CI runs, turns every warning into an error.
 - `cargo xtask deps`, a part of `lint`, reads `cargo tree` for `mrrpd` and fails when a crate outside the short allow-list in `xtask/src/deps.rs` appears.
-- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. `mrrpd` comes out at about 780 kB, the greeter's prototype at 14.8 MB.
+- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. `mrrpd` comes out at about 790 kB, the greeter at 14.4 MB, fonts and theme included.
 - The fuzz targets need a nightly compiler to run, but `cargo xtask lint` checks with the stable one that they still build.
 - Slint is pinned to an exact version (`=1.19.1`). Themes depend on its behaviour, so upgrading it is a deliberate change with new golden images.
 - File descriptors are always `OwnedFd` or `BorrowedFd`. One stray `close(4)` in the prototype closed the worker's own signal descriptor and hung every VT switch.
@@ -723,7 +723,7 @@ While a user is logged in, Mrrp is two sleeping processes. The target is at most
 | Greeter, login screen shown | 40,000 kB | 20,100 kB | 31,700 kB | 34,900 kB |
 | Greeter, user logged in | 0 | 0 | 0 | 0 |
 
-The targets leave room because the prototype daemon has no config, no control socket and no state. With config and state (M2), the daemon has 180 kB of private memory and a session's worker 852 kB *(VM)*. The greeter's figure is for one 1080p monitor with a wallpaper. Two screen buffers of 8.3 MB come on top, in the graphics driver.
+The targets leave room because the prototype daemon has no config, no control socket and no state. With config and state (M2), the daemon has 180 kB of private memory and a session's worker 852 kB *(VM)*. The greeter's figure is for one 1080p monitor with a wallpaper. M3's, with the built-in theme and no wallpaper, uses 25,300 kB (PSS), 15,000 of them private *(VM)*. Two screen buffers of 8.3 MB come on top, in the graphics driver.
 
 ### Compared with SDDM
 
@@ -779,8 +779,9 @@ The greeter opens the graphics card through logind, lets Slint draw the theme in
 - During boot, the first card may be `simpledrm`, a stand-in on the firmware's framebuffer that vanishes when the real driver loads. The greeter skips it and waits up to 10 s for a card marked `boot_vga` or `boot_display`, then takes what there is. GDM does the same.
 - Each connected monitor gets its preferred mode (or the one in `mrrp.toml`), a free CRTC, two dumb buffers, and its own instance of the theme.
 - Monitors on different GPUs need nothing special. The picture is drawn in memory and copied to a buffer on the card that owns the monitor. On your laptop, the panel hangs on the Intel GPU and HDMI on the NVIDIA one.
-- Hotplug arrives through `udev`. If the monitor with the login form is unplugged, another one becomes `primary`.
-- After `blank_after` seconds without input, the displays are switched off. The next key or movement wakes them.
+- For the pointer, the monitors stand side by side, in the order in which the cards list them.
+- Hotplug arrives through `udev`. If the monitor with the login form is unplugged, another one becomes `primary`. A monitor that refuses its configured mode gets its preferred one.
+- After `blank_after` seconds without input, the displays are switched off. The next key or movement wakes them and does nothing else: nobody could see what it would do. Some monitors report themselves as unplugged while they are off, so hotplug is looked at only after waking.
 
 ### Drawing a frame
 
@@ -829,7 +830,7 @@ Mrrp implements Slint's public `Platform` trait instead. The prototype needed ab
 - Text covers Latin, Cyrillic, Arabic, Hebrew, Devanagari and Thai, and colour emoji, as long as a font is installed. It uses the system's fonts through fontconfig.
 - A theme can bring fonts with `import "fonts/Name.ttf";` in its `.slint` file.
 - The greeter carries a small font of its own. On a system without any font, Slint 1.19.1 panics at the first text, even if the theme imports one. Adding the built-in font to Slint's font collection (`set_shared_collection`) fixes that, and a broken font file does no harm. Both were tried.
-- `packaging/` runs `fc-cache -s` after installation. Without a font cache, the first start spends about 290 ms searching for fonts.
+- `packaging/` runs `fc-cache -s` after installation. Without a font cache, the first start spends about 290 ms searching for fonts, and a VM without any font configuration took 1,500 ms. A second thread does this while the theme is being compiled.
 
 ### Performance targets
 
@@ -840,6 +841,8 @@ Mrrp implements Slint's public `Platform` trait instead. The prototype needed ab
 | Key press → updated frame | under 16 ms | 0.3 ms to draw it *(laptop)* |
 | Password accepted → VT switched | under 250 ms | 175 to 229 ms *(VM)* |
 | Moments without a picture during a login | 0 | 0 *(VM)* |
+
+The built-in theme (M3, without a wallpaper) has its first frame 80 to 160 ms after the greeter's start, and 190 to 310 ms after `mrrpd`'s *(VM)*. The keyboard, the mouse and the pointer's image are opened only after it, which takes another 35 to 100 ms: nobody types before there is something to see.
 
 ## Theme engine
 
@@ -910,11 +913,15 @@ export global Mrrp {
     in property <string> prompt: "Password";   // PAM's question, whatever it is
     in property <bool> prompt-secret: true;
     in property <string> message;              // errors and information from PAM
+    in property <string> notice;               // what is wrong with the configuration
     in property <bool> caps-lock;
     in property <string> time;
     in property <string> date;
     in property <string> hostname;
     in property <bool> can-suspend: true;
+
+    in property <bool> can-start-clean;        // a session has just failed, so offer:
+    in-out property <bool> clean;              // without what the user's shell sets
 
     callback select-user(index: int);
     callback submit(answer: string);
@@ -924,6 +931,7 @@ export global Mrrp {
 }
 ```
 
+- Until M5, `avatar`, `has-avatar`, `logged-in`, `can-suspend` and `power` are missing. They come with the themes that use them.
 - `prompt` and `phase` are enough for passwords, one-time codes and password changes. A theme that shows `prompt` supports them all.
 - `starting` is the cue for a farewell animation. Mrrp waits for it to end, for at most 400 ms.
 - Properties may be added within a version. Removing or changing one makes a new version, and Mrrp keeps the old one for themes that ask for it.
@@ -1167,6 +1175,11 @@ loop {
 }
 ```
 
+Two things do not arrive as messages, and the greeter finds them out by itself:
+
+- **Waking up after suspend.** The alarm that moves the clock also rings when the time of day jumps. If `CLOCK_BOOTTIME` has moved ahead of `CLOCK_MONOTONIC`, the computer has slept, and the greeter sets the modes again and looks for monitors. Nothing has to speak D-Bus for that.
+- **A VT switch that was undone at once.** logind takes the devices away and gives them back, but announces only what is different in the end, and libseat listens to nothing else. The greeter would go on with dead input devices. It therefore checks every input device that libinput closes. If one is dead but still there, and libseat has no explanation within 50 ms, the greeter begins anew, as after any other VT switch.
+
 ### Default keys
 
 | Key | Action | Handled by |
@@ -1292,8 +1305,8 @@ The rule is that there is always a way to log in. Each layer has a simpler one b
 | `mrrp.toml` missing or broken | Built-in defaults, and a banner with the line number |
 | Theme broken or missing | The default theme and a banner |
 | GPU renderer does not start | CPU renderer |
-| Greeter crashes, hangs, or draws nothing for 10 s | Started again with the default theme. The daemon pings it, because a greeter that hangs would also block Ctrl+Alt+F-keys |
-| The default theme fails too, or there is no usable display | Mrrp's text greeter on VT 1 |
+| Greeter crashes, hangs, or draws nothing for 10 s | Started again with the default theme. The daemon pings it every 5 s, because a greeter that hangs would also block Ctrl+Alt+F-keys |
+| The default theme fails too, or there is no usable display | Mrrp's text greeter on VT 1, until the next `systemctl reload mrrp` |
 | No keyboard | The login screen waits; one that is plugged in works at once |
 | PAM file missing | The login screen says which file, and `mrrp doctor` explains |
 | Worker crashes before the session exists | The login screen reports it and is ready for another try |
@@ -1302,7 +1315,9 @@ The rule is that there is always a way to log in. Each layer has a simpler one b
 | `mrrpd` cannot start at all | After five attempts in 30 s, systemd starts a text login on tty1 |
 | Everything looks fine but the theme is unusable | Ctrl+Alt+Backspace |
 
-Three of these rows were tested *(VM)*, with the unit file shown under [Packaging](#packaging):
+Until M5 there is only the default theme. The greeter gets one more chance after a crash and none after a hang, then the text greeter takes over *(VM)*: 14.8 s after the greeter stopped answering, in the scenario.
+
+Three more rows were tested *(VM)*, with the unit file shown under [Packaging](#packaging):
 
 - `kill -9` on the daemon, `systemctl restart`, and `stop` followed by `start` all left Mango running.
 - A daemon that always fails led to a text login.
@@ -1321,7 +1336,7 @@ The messages between daemon and worker carry a version number, so a new daemon c
 
 ### The text greeter
 
-`mrrpd text-greeter` asks for a name and a password on a plain console, over the same protocol as the graphical one. It needs no library, no font and no graphics driver. It is the first greeter to be written (M1), and afterwards it stays as the fallback.
+`mrrpd text-greeter` asks for a name and a password on a plain console, over the same protocol as the graphical one. It needs no library, no font and no graphics driver. It is the first greeter to be written (M1), and afterwards it stays as the fallback. `mrrpd --text` uses nothing else.
 
 | Key | Action |
 | --- | --- |
@@ -1384,19 +1399,27 @@ qemu-system-x86_64 -name Mrrp -nodefaults -no-user-config -no-reboot \
   -kernel "/usr/lib/modules/$(uname -r)/vmlinuz" -initrd initrd.img \
   -append "console=ttyS0 loglevel=4 panic=-1 systemd.show_status=0 plymouth.ignore-serial-consoles systemd.getty_auto=no systemd.wants=mrrp-scenario@lost-switch.service" \
   -fsdev local,id=usr,path=/usr,security_model=none,multidevs=remap,readonly=on \
-  -device virtio-9p-pci,fsdev=usr,mount_tag=usr \
+  -device pcie-root-port,id=port0,chassis=0 \
+  -device virtio-9p-pci,fsdev=usr,mount_tag=usr,bus=port0,x-pcie-pm-no-soft-reset=on \
   -fsdev local,id=share,path=share,security_model=none,multidevs=remap,readonly=on \
-  -device virtio-9p-pci,fsdev=share,mount_tag=share \
+  -device pcie-root-port,id=port1,chassis=1 \
+  -device virtio-9p-pci,fsdev=share,mount_tag=share,bus=port1,x-pcie-pm-no-soft-reset=on \
   -fsdev local,id=out,path=out,security_model=none,multidevs=remap \
-  -device virtio-9p-pci,fsdev=out,mount_tag=out \
-  -device virtio-vga,xres=1920,yres=1080 -display none \
-  -device virtio-keyboard-pci -device virtio-mouse-pci \
+  -device pcie-root-port,id=port2,chassis=2 \
+  -device virtio-9p-pci,fsdev=out,mount_tag=out,bus=port2,x-pcie-pm-no-soft-reset=on \
+  -device pcie-root-port,id=port3,chassis=3 \
+  -device virtio-vga,xres=1920,yres=1080,bus=port3,x-pcie-pm-no-soft-reset=on -display none \
+  -device pcie-root-port,id=port4,chassis=4 \
+  -device virtio-keyboard-pci,bus=port4,x-pcie-pm-no-soft-reset=on \
+  -device pcie-root-port,id=port5,chassis=5 \
+  -device virtio-mouse-pci,bus=port5,x-pcie-pm-no-soft-reset=on \
   -qmp unix:qmp.sock,server=on,wait=off -serial file:serial.log
 ```
 
+- `x-pcie-pm-no-soft-reset` lets the virtual devices remember everything while the VM sleeps, or it would wake up without its `/usr`. It needs a PCI Express port for each.
 - `cargo xtask vm` uses `target/vm` itself, and `-display gtk` for the window. With `--shell`, the serial port is on the terminal (`-serial mon:stdio`).
 - `systemd.wants=` chooses what the VM is for: a scenario, the root shell, or Mrrp on VT 1.
-- `share` holds the `/etc` skeleton, with the files from `packaging/` in it, and the new binaries, and `out` receives logs: `journal.log` when a shell or a scenario ends, and from a scenario also `scenario.log` and `result`.
+- `share` holds the `/etc` skeleton, with the files from `packaging/` in it, the host's font configuration and font cache, and the new binaries, and `out` receives logs: `journal.log` when a shell or a scenario ends, and from a scenario also `scenario.log` and `result`.
 - If an update has removed the running kernel's files, the newest installed kernel is booted.
 - The initramfs contains one static Rust program and four kernel modules (`netfs`, `9pnet`, `9pnet_virtio`, `9p`). A module that is built into the kernel is left out.
 - Scenarios type on a keyboard that they create inside the VM with `uinput`, so they can time what follows a key. It sends key positions, so the guest's keyboard layout matters. QMP's `send-key` does the same from outside.
@@ -1497,6 +1520,12 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `daemon-kill`, `daemon-restart`, `daemon-stop-start` | The session never notices, and its later end is still seen |
 | `worker-kill` | The desktop goes on, and the login screen comes when it ends |
 | `broken-service` | A text login on tty1 after five failures |
+| `graphical-login` | The first frame of the graphical login screen comes within 400 ms of its start. A wrong password, a right one, a session that ends at once and a logout each leave it ready for the next login |
+| `accent` | A password with a dead key and a Latin-9 keyboard (`pêche`) is accepted |
+| `vt-switches` | 50 switches away and back, half of them as fast as the kernel can. It is the same greeter, with the same number of open files, and it takes the password |
+| `hotplug` | Another card and its monitor come and go, then there is no monitor at all, then one again |
+| `suspend` | The VM sleeps, and the greeter notices and goes on. Only once per boot: QEMU's PC does not sleep a second time |
+| `hanging-greeter`, `crashing-greeter` | The text greeter takes over and lets the user in |
 | `broken-theme`, `frozen-theme`, `no-fonts` | A usable login screen within 10 s |
 | `plymouth` | No gap between the splash and the login screen |
 | `stall` | Each process in turn is stopped for 2 s at each step of the handoff; every run ends on a login screen or in a session |
@@ -1654,6 +1683,10 @@ The login screen on your real display, with the built-in theme only.
 - When the VT is switched away, the next `page_flip` fails with `EACCES`, often before libseat reports it. Treat it as "paused".
 - libseat must be told that the seat was released (`disable()`), or the VT switch hangs.
 - Slint's `Platform` blinks the text cursor once a second by default (`cursor_flash_cycle`). Stop it while the display is off.
+- libseat can miss a VT switch that is undone within about 50 ms ([Input and the event loop](#input-and-the-event-loop)).
+- `timerfd_settime` with `TFD_TIMER_CANCEL_ON_SET` fails with `ECANCELED` if the clock has jumped since the last call, as it does after a suspend. The timer is set nevertheless, but the news is used up.
+- A text field in Slint loses the keyboard when it becomes invisible, and does not get it back by itself.
+- logind hands out a device again only if the old descriptor was given back. Closing it is not enough.
 
 ### M4 · Handoff
 
@@ -1760,14 +1793,14 @@ This starts the development build as a system service with its login screen on V
 sudo systemd-run --unit=mrrp-dev --service-type=notify --property=KeyringMode=inherit --property=FileDescriptorStoreMax=64 /usr/local/lib/mrrp/mrrpd --vt 8
 ```
 
-With `--vt`, the daemon leaves VT 1 and Plymouth alone. `sudo systemctl stop mrrp-dev` ends it. The programs, the PAM files and the `mrrp` user must be there first. `mrrp-exec` runs as the user who logs in, so it cannot stay in a home folder that is closed to others:
+With `--vt`, the daemon leaves VT 1 and Plymouth alone. With `--text` as well, it shows the text greeter. `sudo systemctl stop mrrp-dev` ends it. The programs, the PAM files and the `mrrp` user must be there first. `mrrp-exec` runs as the user who logs in, so it cannot stay in a home folder that is closed to others:
 
 ```bash
-cargo build --release --package mrrpd
+cargo build --release --package mrrpd --package mrrp-greeter
 ```
 
 ```bash
-sudo install -D -t /usr/local/lib/mrrp target/release/mrrpd target/release/mrrp-exec
+sudo install -D -t /usr/local/lib/mrrp target/release/mrrpd target/release/mrrp-exec target/release/mrrp-greeter
 ```
 
 ```bash
@@ -1782,6 +1815,22 @@ Log in there as a second user. Your own user already has a session, so Mrrp woul
 
 ```bash
 sudo useradd --create-home mrrptest && sudo passwd mrrptest
+```
+
+What the greeter says, with the time of its first frame:
+
+```bash
+journalctl --boot --identifier=mrrpd --identifier=mrrp-greeter
+```
+
+The gate of M3 asks for 50 VT switches and 20 suspends. Both commands begin with Mrrp's VT, and the first one ends on the VT where it was started:
+
+```bash
+sudo sh -c 'here=$(fgconsole); for i in $(seq 50); do chvt 8; sleep 1; chvt "$here"; sleep 1; done'
+```
+
+```bash
+sudo sh -c 'chvt 8; sleep 2; for i in $(seq 20); do rtcwake --mode no --seconds 15 && systemctl suspend; sleep 20; done'
 ```
 
 ### Making it the default
@@ -1811,7 +1860,7 @@ Try step 3 once before you need it.
 
 ## Risks
 
-The largest risk is that everything about displays has only been tried in a VM. M3 and M4 have their gates on the laptop for that reason.
+The largest risk is that everything about displays has only been tried in a VM. M3 and M4 have their gates on the laptop for that reason, and M3's is still open.
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |

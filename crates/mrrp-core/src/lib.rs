@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod etc;
 pub mod message;
 pub mod offer;
 pub mod seat;

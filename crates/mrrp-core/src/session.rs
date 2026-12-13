@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::etc;
+
 /// Where programs are looked for before anything has set another `PATH`.
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin";
 
@@ -370,16 +372,18 @@ pub struct Locale {
 impl Locale {
     /// The system's, as `localectl` has set it.
     pub fn system() -> Self {
-        let text = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
-        Self::from_conf(&text)
+        Self::name_for("LC_MESSAGES").map(|name| Self::from_name(&name)).unwrap_or_default()
     }
 
-    fn from_conf(text: &str) -> Self {
-        let value = |name: &str| {
-            let value = text.lines().find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))?;
-            Some(value.trim_matches(['"', '\''])).filter(|value| !value.is_empty())
-        };
-        value("LC_MESSAGES").or_else(|| value("LANG")).map(Self::from_name).unwrap_or_default()
+    /// What the system's is called for one purpose, such as `LC_TIME`:
+    /// `fr_FR.UTF-8`. None if nobody has set any.
+    pub fn name_for(category: &str) -> Option<String> {
+        let text = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
+        Self::name_in(&text, category).map(str::to_owned)
+    }
+
+    fn name_in<'a>(text: &'a str, category: &str) -> Option<&'a str> {
+        etc::value(text, category).or_else(|| etc::value(text, "LANG"))
     }
 
     /// From `fr_FR.UTF-8` or `sr_RS@latin`.
@@ -530,9 +534,14 @@ mod tests {
         assert_eq!(name("sr_RS.UTF-8@latin"), "kuca");
         assert_eq!(name("sr_RS.UTF-8"), "house");
         assert_eq!(name("C.UTF-8"), "house");
-        assert_eq!(Locale::from_conf("LANG=\"de_DE.UTF-8\"\n"), Locale::from_name("de_DE"));
-        assert_eq!(Locale::from_conf("LANG=de_DE.UTF-8\nLC_MESSAGES=fr_FR\n"), Locale::from_name("fr_FR"));
-        assert_eq!(Locale::from_conf("# nothing\n"), Locale::default());
+    }
+
+    #[test]
+    fn the_system_has_a_language_for_each_purpose() {
+        let text = "LANG=\"de_DE.UTF-8\"\nLC_TIME=fr_FR.UTF-8\n";
+        assert_eq!(Locale::name_in(text, "LC_MESSAGES"), Some("de_DE.UTF-8"));
+        assert_eq!(Locale::name_in(text, "LC_TIME"), Some("fr_FR.UTF-8"));
+        assert_eq!(Locale::name_in("# nothing\n", "LC_TIME"), None);
     }
 
     #[test]

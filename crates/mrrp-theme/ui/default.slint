@@ -1,0 +1,285 @@
+// The theme that is built into the greeter. It needs nothing but the font
+// that is built in as well.
+
+import { Mrrp, Phase } from "@mrrp";
+
+// Something to press, with the pointer or with Enter and Space.
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <color> ink;
+    in property <color> accent;
+    in property <bool> chosen;
+    callback clicked;
+
+    width: label.preferred-width + 28px;
+    height: 36px;
+    border-radius: 18px;
+    border-width: scope.has-focus ? 2px : 1px;
+    border-color: scope.has-focus ? root.accent : root.ink.with-alpha(root.chosen ? 30% : 0%);
+    background: root.ink.with-alpha(touch.pressed ? 20% : touch.has-hover ? 12% : root.chosen ? 10% : 0%);
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    label := Text {
+        text: root.text;
+        color: root.ink.with-alpha(root.chosen || touch.has-hover || scope.has-focus ? 100% : 75%);
+        font-size: 14px;
+    }
+    scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Login inherits Rectangle {
+    in property <color> accent;
+    in property <color> ink;
+    in property <color> base;
+    in property <color> alarm;
+    property <bool> asks: Mrrp.phase == Phase.prompt || Mrrp.phase == Phase.failed || Mrrp.phase == Phase.busy;
+
+    forward-focus: field;
+    // The field loses the keyboard when it disappears.
+    changed asks => {
+        if self.asks {
+            field.focus();
+        }
+    }
+    width: 380px;
+    opacity: Mrrp.phase == Phase.starting ? 0.6 : 1;
+    animate opacity { duration: 150ms; }
+
+    VerticalLayout {
+        alignment: start;
+        spacing: 14px;
+
+        if Mrrp.users.length > 0: HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 84px;
+                height: 84px;
+                border-radius: 42px;
+                background: root.accent;
+                Text {
+                    text: Mrrp.users[Mrrp.user].initial;
+                    color: root.base;
+                    font-size: 36px;
+                    font-weight: 600;
+                }
+            }
+        }
+        if Mrrp.users.length > 0: Text {
+            text: Mrrp.users[Mrrp.user].label;
+            color: root.ink;
+            font-size: 22px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Rectangle {
+            height: 48px;
+            border-radius: 24px;
+            background: #00000050;
+            border-width: field.has-focus ? 2px : 1px;
+            border-color: Mrrp.phase == Phase.failed ? root.alarm : field.has-focus ? root.accent : root.ink.with-alpha(25%);
+            animate border-color { duration: 120ms; }
+            visible: root.asks;
+
+            field := TextInput {
+                x: 22px;
+                width: parent.width - 44px - (layout.visible ? layout.width : 0px);
+                height: 100%;
+                vertical-alignment: center;
+                single-line: true;
+                color: root.ink;
+                selection-background-color: root.accent.with-alpha(40%);
+                selection-foreground-color: root.ink;
+                font-size: 16px;
+                input-type: Mrrp.prompt-secret ? InputType.password : InputType.text;
+                accessible-label: Mrrp.prompt;
+                accepted => {
+                    Mrrp.submit(self.text);
+                    self.text = "";
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        if self.text == "" {
+                            Mrrp.cancel();
+                        }
+                        self.text = "";
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow && Mrrp.user + 1 < Mrrp.users.length {
+                        Mrrp.select-user(Mrrp.user + 1);
+                        return accept;
+                    }
+                    if event.text == Key.UpArrow && Mrrp.user > 0 {
+                        Mrrp.select-user(Mrrp.user - 1);
+                        return accept;
+                    }
+                    reject
+                }
+            }
+            if field.text == "": Text {
+                x: 22px;
+                width: field.width;
+                text: Mrrp.phase == Phase.busy ? "…" : Mrrp.prompt;
+                color: root.ink.with-alpha(50%);
+                font-size: 16px;
+                overflow: elide;
+            }
+            // Next to the password: a wrong layout is the most common reason
+            // for one that is refused.
+            layout := Chip {
+                x: parent.width - self.width - 6px;
+                visible: Mrrp.layouts.length > 1;
+                text: Mrrp.layouts.length > 1 ? Mrrp.layouts[Mrrp.layout].label : "";
+                ink: root.ink;
+                accent: root.accent;
+                clicked => {
+                    Mrrp.next-layout();
+                    field.focus();
+                }
+            }
+        }
+        Text {
+            text: Mrrp.message;
+            visible: self.text != "";
+            color: Mrrp.phase == Phase.failed ? root.alarm : root.ink;
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Caps Lock is on";
+            visible: Mrrp.caps-lock && root.asks;
+            color: root.ink.with-alpha(75%);
+            font-size: 14px;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+export component Greeter inherits Window {
+    in property <color> accent: #89b4fa;
+    in property <color> ink: #cdd6f4;
+    in property <color> base: #1e1e2e;
+    in property <color> alarm: #f38ba8;
+    // Set by Mrrp, once per monitor.
+    in property <bool> primary: true;
+
+    background: @linear-gradient(160deg, root.base.brighter(25%) 0%, root.base 45%, root.base.darker(45%) 100%);
+    default-font-family: "Inter";
+    default-font-size: 14px;
+    forward-focus: login;
+    // Another monitor has been unplugged, and this one takes its place.
+    changed primary => {
+        if self.primary {
+            login.focus();
+        }
+    }
+
+    VerticalLayout {
+        y: root.height * 12%;
+        height: self.preferred-height;
+        Text {
+            text: Mrrp.time;
+            color: root.ink;
+            font-size: max(64px, min(112px, root.height * 12%));
+            font-weight: 300;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: Mrrp.date;
+            color: root.ink.with-alpha(75%);
+            font-size: 18px;
+            horizontal-alignment: center;
+        }
+    }
+
+    login := Login {
+        x: (root.width - self.width) / 2;
+        y: root.height * 46%;
+        height: root.height - self.y - 80px;
+        visible: root.primary;
+        accent: root.accent;
+        ink: root.ink;
+        base: root.base;
+        alarm: root.alarm;
+    }
+
+    if root.primary && Mrrp.phase != Phase.starting: HorizontalLayout {
+        x: 24px;
+        y: root.height - 60px;
+        width: root.width - 48px;
+        height: 36px;
+        spacing: 8px;
+
+        Chip {
+            visible: Mrrp.sessions.length > 0;
+            text: Mrrp.sessions.length > 0 ? Mrrp.sessions[Mrrp.session].label : "";
+            ink: root.ink;
+            accent: root.accent;
+            clicked => {
+                Mrrp.session = Math.mod(Mrrp.session + 1, Mrrp.sessions.length);
+                login.focus();
+            }
+        }
+        if Mrrp.can-start-clean: Chip {
+            text: Mrrp.clean ? "Without your shell's settings" : "Try without your shell's settings";
+            ink: root.ink;
+            accent: root.accent;
+            chosen: Mrrp.clean;
+            clicked => {
+                Mrrp.clean = !Mrrp.clean;
+                login.focus();
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        // As many as fit. The arrow keys reach the others.
+        if Mrrp.users.length > 1: Flickable {
+            width: min(people.preferred-width, root.width / 2);
+            viewport-width: people.preferred-width;
+            people := HorizontalLayout {
+                spacing: 8px;
+                for user[index] in Mrrp.users: Chip {
+                    text: user.label;
+                    ink: root.ink;
+                    accent: root.accent;
+                    chosen: index == Mrrp.user;
+                    clicked => {
+                        Mrrp.select-user(index);
+                        login.focus();
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: Mrrp.hostname;
+            color: root.ink.with-alpha(50%);
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.primary && Mrrp.notice != "": Rectangle {
+        y: 0px;
+        height: 36px;
+        background: #f9e2af;
+        Text {
+            width: parent.width - 48px;
+            text: Mrrp.notice;
+            color: #1e1e2e;
+            font-size: 14px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}

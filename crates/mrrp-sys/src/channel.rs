@@ -6,7 +6,8 @@ use std::marker::PhantomData;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use mrrp_core::message::{self, DeserializeOwned, Serialize};
-use mrrp_sys::socket::{Incoming, Socket};
+
+use crate::socket::{Incoming, Socket};
 
 /// Sends `Out`, receives `In`.
 pub struct Channel<Out, In> {

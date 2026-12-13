@@ -10,6 +10,7 @@ mod broken_config;
 mod broken_service;
 mod choose_session;
 mod exit_at_once;
+mod graphical;
 mod inside;
 #[allow(unsafe_code)]
 mod keyboard;
@@ -57,6 +58,13 @@ fn run(name: &str) -> Result<()> {
         "broken-config" => broken_config::run(),
         "root" => root::run(),
         "broken-service" => broken_service::run(),
+        "graphical-login" => graphical::login(),
+        "accent" => graphical::accent(),
+        "vt-switches" => graphical::vt_switches(),
+        "hotplug" => graphical::hotplug(),
+        "suspend" => graphical::suspend(),
+        "hanging-greeter" => graphical::hanging(),
+        "crashing-greeter" => graphical::crashing(),
         // What the desktop starts in those that have one.
         inside::NAME => inside::run(),
         _ => bail!("no scenario is called {name:?}"),

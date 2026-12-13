@@ -26,6 +26,13 @@ pub const ALL: &[&str] = &[
     "broken-config",
     "root",
     "broken-service",
+    "graphical-login",
+    "accent",
+    "vt-switches",
+    "hotplug",
+    "suspend",
+    "hanging-greeter",
+    "crashing-greeter",
 ];
 
 /// For a whole run, with the boot. The scenario's service has its own, shorter limit.

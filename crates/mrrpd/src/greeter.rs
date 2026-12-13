@@ -1,24 +1,21 @@
 //! `mrrpd text-greeter`: a name and a password on a plain console.
 //!
-//! The first greeter, and later the one that still works when the graphical
-//! one does not. It uses ASCII only: a console font may have nothing else.
+//! The one that still works when the graphical one does not. It uses ASCII
+//! only: a console font may have nothing else.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 
-use mrrp_core::config::{Config, Problem, Severity};
-use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter, VERSION, Zeroizing};
+use mrrp_core::config::{self, Config, Problem};
+use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter, Zeroizing};
 use mrrp_core::offer::{Offer, Person};
-use mrrp_core::session::{self, Locale, Session};
-use mrrp_core::state::State;
+use mrrp_core::session::Session;
+use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::socket::Socket;
-use mrrp_sys::user::User;
-use mrrp_sys::{process, terminal};
+use mrrp_sys::{During, login_screen, process, terminal};
 
-use crate::During;
-use crate::channel::{Channel, Received};
 use crate::keys::{Decoder, Key};
 
 /// PAM takes answers of up to 511 bytes.
@@ -32,14 +29,7 @@ const WORKER: u64 = 2;
 pub fn run() -> io::Result<()> {
     let daemon: Channel<FromGreeter, ToGreeter> = process::inherited_socket()?.into();
     process::forbid_core_dumps().during("forbidding core dumps")?;
-    let remembered = match daemon.receive()? {
-        Some((ToGreeter::Hello { version: VERSION, remembered }, _)) => remembered,
-        Some((ToGreeter::Hello { version, .. }, _)) => {
-            return Err(io::Error::other(format!("the daemon speaks version {version}, this is {VERSION}")));
-        }
-        Some(_) => return Err(io::Error::other("the first message is no greeting")),
-        None => return Ok(()),
-    };
+    let Some(remembered) = login_screen::greeting(&daemon)? else { return Ok(()) };
     let (config, problems) = Config::load();
     let keyboard = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     terminal::read_keys(&keyboard).during("setting up the terminal")?;
@@ -52,7 +42,7 @@ pub fn run() -> io::Result<()> {
         worker: None,
         attempt: 0,
         poller,
-        offer: offer(&config, remembered),
+        offer: login_screen::offer(&config, remembered),
         chosen: None,
         clean: false,
         screen: Screen::new(io::stdout()),
@@ -95,33 +85,6 @@ pub fn run() -> io::Result<()> {
             }
         }
     }
-}
-
-/// Looks up who and what there is.
-fn offer(config: &Config, remembered: State) -> Offer {
-    let people = User::all().unwrap_or_else(|e| {
-        log!("listing the users: {e}");
-        Vec::new()
-    });
-    let people = people
-        .into_iter()
-        .filter(|user| config.users.includes(&user.name, user.uid, &user.shell))
-        .map(|user| Person { name: user.name, full_name: user.full_name })
-        .collect();
-    let (installed, broken) = session::installed(&Locale::system());
-    for (file, why) in broken {
-        log!("{}: {why}", file.display());
-    }
-    Offer::new(config, remembered, people, installed)
-}
-
-/// The worst of what is wrong with the configuration, in one line.
-fn summary(problems: &[Problem]) -> Option<String> {
-    let worst = problems.iter().find(|problem| problem.severity == Severity::Error).or(problems.first())?;
-    Some(match problems.len() - 1 {
-        0 => worst.to_string(),
-        more => format!("{worst} (and {more} more, see \"mrrp check\")"),
-    })
 }
 
 /// What is going on between the person and the worker.
@@ -249,9 +212,8 @@ impl Dialogue {
 
 impl Greeter {
     fn welcome(&mut self, problems: &[Problem]) -> io::Result<()> {
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        self.screen.line(&format!("Mrrp on {}", host.trim()))?;
-        if let Some(summary) = summary(problems) {
+        self.screen.line(&format!("Mrrp on {}", login_screen::host_name()))?;
+        if let Some(summary) = config::summary(problems) {
             self.screen.line(&summary)?;
         }
         let names: Vec<String> = self.offer.people.iter().map(described).collect();
@@ -383,6 +345,7 @@ impl Greeter {
     fn daemon_message(&mut self, message: ToGreeter, descriptor: Option<OwnedFd>) -> io::Result<()> {
         match message {
             ToGreeter::Hello { .. } | ToGreeter::Exit => {}
+            ToGreeter::Ping => self.daemon.send(&FromGreeter::Alive)?,
             ToGreeter::Conversation { attempt } => {
                 if let Some(descriptor) = descriptor
                     && attempt == self.attempt
@@ -565,8 +528,6 @@ fn printable(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     fn type_text(dialogue: &mut Dialogue, text: &str) -> Vec<Step> {
@@ -639,16 +600,6 @@ mod tests {
         assert_eq!(dialogue.key(Key::Tab), Step::None);
         dialogue.asked(true);
         assert_eq!(dialogue.key(Key::Clean), Step::None);
-    }
-
-    #[test]
-    fn the_worst_problem_is_shown() {
-        let mut config = Config::default();
-        assert_eq!(summary(&[]), None);
-        let problems = config.apply(Path::new("/etc/mrrp/mrrp.toml"), "[users]\nhidden = []\nmin_uid = \"x\"\n");
-        let line = summary(&problems).unwrap();
-        assert!(line.starts_with("mrrp.toml:3:11 ") && line.contains("and 1 more"), "{line}");
-        assert!(!summary(&problems[..1]).unwrap().contains("more"));
     }
 
     #[test]

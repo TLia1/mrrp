@@ -18,24 +18,23 @@ use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 use mrrp_core::config::Config;
-use mrrp_core::message::{FromGreeter, FromWorker, Job, ToGreeter, ToWorker, VERSION};
+use mrrp_core::message::{FromGreeter, FromWorker, GreeterKind, Job, ToGreeter, ToWorker, VERSION};
 use mrrp_core::seat::{Action, Event, Rules, Seat, WorkerId};
 use mrrp_core::state::{self, State};
+use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::process::{self, Ending};
 use mrrp_sys::signals::{self, Signals};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::vt::{ActiveVt, Vt};
-
-use crate::During;
-use crate::channel::{Channel, Received};
+use mrrp_sys::{During, log};
 
 /// Says that the daemon has been started since the computer was, also after
 /// a crash or an update.
 const STARTED: &str = "/run/mrrp/started";
 
-pub fn run(vt: u32) -> io::Result<()> {
-    let mut daemon = Daemon::new(vt)?;
+pub fn run(vt: u32, greeter: GreeterKind) -> io::Result<()> {
+    let mut daemon = Daemon::new(vt, greeter)?;
     daemon.tell(Event::Time)?;
     tell_systemd("READY=1");
     let result = daemon.run();
@@ -118,7 +117,7 @@ impl Source {
 }
 
 impl Daemon {
-    fn new(vt: u32) -> io::Result<Self> {
+    fn new(vt: u32, greeter: GreeterKind) -> io::Result<Self> {
         let wanted = [signals::TERMINATE, signals::INTERRUPT, signals::HANG_UP];
         let signals = Signals::block(&wanted).during("blocking signals")?;
         let console = Vt::console()?;
@@ -131,7 +130,7 @@ impl Daemon {
         log!("login screen on VT {vt}, VT {front} is in front");
         let rules = read_rules();
         let remembered = State::load(Path::new(state::FILE));
-        let seat = Seat::new(vt, front, rules, remembered, is_first_start(), Instant::now());
+        let seat = Seat::new(vt, front, greeter, rules, remembered, is_first_start(), Instant::now());
         Ok(Self {
             seat,
             console,
@@ -183,8 +182,8 @@ impl Daemon {
 
     fn perform(&mut self, action: Action) -> io::Result<Option<Event>> {
         match action {
-            Action::StartGreeter(id) => {
-                if let Err(e) = self.start_greeter(id) {
+            Action::StartGreeter(id, kind) => {
+                if let Err(e) = self.start_greeter(id, kind) {
                     return Ok(Some(Event::Gone(id, e.to_string())));
                 }
             }
@@ -268,10 +267,10 @@ impl Daemon {
 
     // The login screen
 
-    fn start_greeter(&mut self, id: WorkerId) -> io::Result<()> {
+    fn start_greeter(&mut self, id: WorkerId, kind: GreeterKind) -> io::Result<()> {
         let (ours, theirs) = Socket::pair()?;
         let channel: Channel<ToGreeter, FromGreeter> = ours.into();
-        self.start_worker(id, Job::Greeter { vt: self.vt }, Some(theirs))?;
+        self.start_worker(id, Job::Greeter { vt: self.vt, kind }, Some(theirs))?;
         self.poller.add(&channel, Interest::Read, Source::Greeter(id).number())?;
         self.greeter = Some((id, channel));
         Ok(())

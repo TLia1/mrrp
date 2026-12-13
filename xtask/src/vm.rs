@@ -121,17 +121,18 @@ impl Vm {
         {
             // `remap` keeps files apart when /usr spans several file systems.
             cmd.arg("-fsdev").arg(format!("local,id={tag},path={path},security_model=none,multidevs=remap{readonly}"));
-            cmd.arg("-device").arg(format!("virtio-9p-pci,fsdev={tag},mount_tag={tag}"));
+            device(&mut cmd, &format!("virtio-9p-pci,fsdev={tag},mount_tag={tag}"));
         }
         let card = if self.gpu { "virtio-vga-gl" } else { "virtio-vga" };
-        cmd.arg("-device").arg(format!("{card},xres=1920,yres=1080"));
+        device(&mut cmd, &format!("{card},xres=1920,yres=1080"));
         cmd.arg("-display").arg(match (self.screen, self.gpu) {
             (Screen::Window, false) => "gtk",
             (Screen::Window, true) => "gtk,gl=on",
             (Screen::Hidden, false) => "none",
             (Screen::Hidden, true) => "egl-headless,rendernode=/dev/dri/renderD128",
         });
-        cmd.args(["-device", "virtio-keyboard-pci", "-device", "virtio-mouse-pci"]);
+        device(&mut cmd, "virtio-keyboard-pci");
+        device(&mut cmd, "virtio-mouse-pci");
         cmd.args(["-qmp", "unix:qmp.sock,server=on,wait=off"]);
         if self.terminal {
             // With QEMU's monitor on the same terminal: Ctrl+C goes to the
@@ -170,6 +171,15 @@ impl Vm {
     }
 }
 
+/// Adds a virtio device that remembers everything while the VM sleeps. They
+/// do so only on a PCI Express port of their own, and otherwise the VM would
+/// wake up without its files.
+fn device(cmd: &mut Command, device: &str) {
+    let port = format!("port{}", cmd.get_args().filter(|arg| *arg == "-device").count() / 2);
+    cmd.arg("-device").arg(format!("pcie-root-port,id={port},chassis={}", &port[4..]));
+    cmd.arg("-device").arg(format!("{device},bus={port},x-pcie-pm-no-soft-reset=on"));
+}
+
 /// What the package installs, and where it goes in the VM: `/usr` is the
 /// host's, but all of these have a place in `/etc` too.
 const PACKAGING: &[(&str, &str)] = &[
@@ -192,6 +202,10 @@ fn lay_out_share(share: &Path) -> Result<()> {
         fs::copy(&from, to).with_context(|| format!("copying {}", from.display()))?;
     }
     fs::copy("/etc/ld.so.cache", etc.join("ld.so.cache")).context("copying /etc/ld.so.cache")?;
+    // Which fonts there are in /usr. Without the cache, every start would
+    // search all of them: a package's installation fills it.
+    copy_tree(Path::new("/etc/fonts"), &etc.join("fonts"))?;
+    copy_tree(Path::new("/var/cache/fontconfig"), &share.join("fontconfig"))?;
     // Newer than /usr: skips rebuilding caches that would come out the same.
     fs::write(etc.join(".updated"), "")?;
     // Git does not keep these.
@@ -202,8 +216,9 @@ fn lay_out_share(share: &Path) -> Result<()> {
     let bin = share.join("bin");
     fs::create_dir(&bin)?;
     // As it is installed: optimised, and with panic = "abort".
-    cargo(&["build", "--quiet", "--release", "--package", "mrrpd", "--package", "mrrp-cli"])?;
-    for program in ["mrrpd", "mrrp-exec", "mrrp"] {
+    let packages = ["--package", "mrrpd", "--package", "mrrp-greeter", "--package", "mrrp-cli"];
+    cargo(&[&["build", "--quiet", "--release"], &packages[..]].concat())?;
+    for program in ["mrrpd", "mrrp-exec", "mrrp-greeter", "mrrp"] {
         fs::copy(target_dir().join("release").join(program), bin.join(program))
             .with_context(|| format!("copying {program}"))?;
     }

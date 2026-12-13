@@ -7,5 +7,18 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+drm.workspace = true
+input.workspace = true
+libseat.workspace = true
+mrrp-core.workspace = true
+mrrp-sys.workspace = true
+mrrp-theme.workspace = true
+rustix = { workspace = true, features = ["event", "fs"] }
+slint.workspace = true
+udev.workspace = true
+xcursor.workspace = true
+xkbcommon.workspace = true
+
 [lints]
 workspace = true

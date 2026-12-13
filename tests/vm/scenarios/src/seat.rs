@@ -38,7 +38,10 @@ impl Seat {
         Ok(seat)
     }
 
+    /// Mrrp shows its text greeter when it starts: what that says can be read
+    /// from the console.
     pub fn without_mrrp() -> Result<Self> {
+        run("systemctl", &["set-environment", "MRRP_OPTIONS=--text"])?;
         Ok(Self { keyboard: Keyboard::new()?, active: ActiveVt::open()? })
     }
 
@@ -252,19 +255,28 @@ pub fn run(program: &str, args: &[&str]) -> Result<String> {
 
 /// Waits until something is the case, and returns how long that took.
 pub fn wait_for(what: &str, condition: impl Fn() -> Result<bool>) -> Result<Duration> {
+    wait_longer(PATIENCE, what, condition)
+}
+
+/// The same, for what takes its time.
+pub fn wait_longer(limit: Duration, what: &str, condition: impl Fn() -> Result<bool>) -> Result<Duration> {
     let start = Instant::now();
-    wait_for_some(what, || Ok(condition()?.then(|| start.elapsed())))
+    wait_until(limit, what, || Ok(condition()?.then(|| start.elapsed())))
 }
 
 /// Waits until there is something.
 pub fn wait_for_some<T>(what: &str, look: impl Fn() -> Result<Option<T>>) -> Result<T> {
-    let deadline = Instant::now() + PATIENCE;
+    wait_until(PATIENCE, what, look)
+}
+
+fn wait_until<T>(limit: Duration, what: &str, look: impl Fn() -> Result<Option<T>>) -> Result<T> {
+    let deadline = Instant::now() + limit;
     loop {
         if let Some(found) = look()? {
             return Ok(found);
         }
         if Instant::now() >= deadline {
-            bail!("waited {} s in vain: {what}. VT {LOGIN_VT} shows:\n{}", PATIENCE.as_secs(), console_text()?);
+            bail!("waited {} s in vain: {what}. VT {LOGIN_VT} shows:\n{}", limit.as_secs(), console_text()?);
         }
         std::thread::sleep(Duration::from_millis(1));
     }

@@ -1,0 +1,548 @@
+//! The greeter's one thread: it sleeps until a key, a device, a screen, the
+//! daemon or the worker wakes it (docs/DESIGN.md, "Input and the event
+//! loop").
+
+use std::cell::RefCell;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use libseat::SeatEvent;
+use mrrp_core::config::{self, Config, Numlock};
+use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter};
+use mrrp_core::seat::CARD_WAIT;
+use mrrp_core::session::Locale;
+use mrrp_sys::channel::{Channel, Received};
+use mrrp_sys::clock::{Alarm, Formatter, Ring};
+use mrrp_sys::poller::{Interest, Poller};
+use mrrp_sys::socket::Socket;
+use mrrp_sys::{During, log, login_screen, process, terminal};
+use mrrp_theme::{Fonts, Layout, Request, Theme, View};
+use slint::platform::{duration_until_next_timer_update, set_platform, update_timers_and_animations};
+
+use crate::cards::{self, Watch};
+use crate::display::Windows;
+use crate::input::{Happening, Input};
+use crate::keyboard::Keyboard;
+use crate::layouts::Names;
+use crate::login::{Login, Step};
+use crate::screens::{Drawn, Screens};
+use crate::seat::Seat;
+
+// What the poller knows the descriptors by.
+const DAEMON: u64 = 0;
+const WORKER: u64 = 1;
+const SEAT: u64 = 2;
+const INPUT: u64 = 3;
+const UDEV: u64 = 4;
+const ALARM: u64 = 5;
+/// This one and those after it.
+const CARDS: u64 = 6;
+
+/// How long an animation waits for its next picture if no screen sets the
+/// pace.
+const TICK: Duration = Duration::from_millis(8);
+
+/// When to try again if the kernel says that the screens belong to someone
+/// else, and libseat says nothing.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// How long libseat has to explain why an input device stopped working.
+const DOUBT: Duration = Duration::from_millis(50);
+
+/// Shows the login screen until the daemon wants it gone.
+pub fn run(started: Instant) -> io::Result<()> {
+    let daemon: Channel<FromGreeter, ToGreeter> = process::inherited_socket()?.into();
+    process::forbid_core_dumps().during("forbidding core dumps")?;
+    let Some(remembered) = login_screen::greeting(&daemon)? else { return Ok(()) };
+    // The slowest part after a boot, and it needs nothing from the rest.
+    let fonts = thread::spawn(Fonts::find);
+    let (config, problems) = Config::load();
+    // The theme does not need the screens yet, and they may take a while.
+    let theme = Theme::built_in().map_err(io::Error::other)?;
+
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    let asks = requests.clone();
+    let asks: Rc<dyn Fn(Request)> = Rc::new(move |request| asks.borrow_mut().push(request));
+
+    let seat = Seat::open().during("opening the seat")?;
+    let poller = Rc::new(Poller::new()?);
+    let watch = Watch::new().during("listening to udev")?;
+    let alarm = Alarm::new()?;
+    poller.add(&daemon, Interest::Read, DAEMON)?;
+    poller.add(&watch, Interest::Read, UDEV)?;
+    poller.add(&alarm, Interest::Read, ALARM)?;
+    seat.with_fd(|fd| poller.add(fd, Interest::Read, SEAT))?;
+
+    // They know other names than the list.
+    let others = !config.users.hide.is_empty() || config.users.allow_root;
+    let login = Login::new(login_screen::offer(&config, remembered), others);
+    let names = Names::find(&config.input.layouts);
+    let layouts = names.list().into_iter().map(|(id, label)| Layout { id, label }).collect();
+    let view = View {
+        sessions: login.sessions(),
+        layouts,
+        notice: config::summary(&problems).unwrap_or_default(),
+        host_name: login_screen::host_name(),
+        ..View::default()
+    };
+    let windows = Windows::default();
+    let fonts = fonts.join().map_err(|_| io::Error::other("the fonts cannot be read"))?;
+    fonts.install().map_err(io::Error::other)?;
+    set_platform(Box::new(windows.clone())).map_err(io::Error::other)?;
+    let now = Instant::now();
+    let app = App {
+        screens: Screens::new(&seat, (&poller, CARDS), (theme, windows), asks, &config),
+        daemon,
+        worker: None,
+        poller,
+        seat,
+        watch,
+        alarm,
+        formatter: Formatter::new(Locale::name_for("LC_TIME").as_deref())?,
+        input: None,
+        names,
+        config,
+        login,
+        view,
+        requests,
+        started,
+        is_ours: false,
+        paused_until: None,
+        doubt_until: None,
+        is_dark: false,
+        is_leaving: false,
+        has_shown: false,
+        hopes_until: now + CARD_WAIT,
+        stale: Stale { cards: true, monitors: false },
+        last_input: now,
+    };
+    app.run()
+}
+
+struct App {
+    daemon: Channel<FromGreeter, ToGreeter>,
+    worker: Option<Channel<Answer, Prompt>>,
+    poller: Rc<Poller>,
+    seat: Seat,
+    watch: Watch,
+    alarm: Alarm,
+    formatter: Formatter,
+    screens: Screens,
+    /// None until there is something to see.
+    input: Option<Input>,
+    names: Names,
+    config: Config,
+    login: Login,
+    /// What all screens show.
+    view: View,
+    /// What the themes have asked for.
+    requests: Rc<RefCell<Vec<Request>>>,
+    started: Instant,
+    /// Whether the screens and the input devices are ours to use, as far as
+    /// libseat has said.
+    is_ours: bool,
+    /// The kernel has said otherwise: do not draw before that.
+    paused_until: Option<Instant>,
+    /// The input devices have said otherwise: believe them after that.
+    doubt_until: Option<Instant>,
+    /// Nobody has touched anything for a while, so the screens are off.
+    is_dark: bool,
+    /// The daemon waits for the last frame.
+    is_leaving: bool,
+    /// The daemon knows that there is something to see.
+    has_shown: bool,
+    /// Until then, the right graphics card may still come.
+    hopes_until: Instant,
+    stale: Stale,
+    last_input: Instant,
+}
+
+/// What has to be looked up again as soon as the seat is ours.
+#[derive(Debug, Clone, Copy)]
+struct Stale {
+    cards: bool,
+    monitors: bool,
+}
+
+impl App {
+    fn run(mut self) -> io::Result<()> {
+        // What it says first, such as why the last session ended.
+        if !self.daemon_messages()? {
+            return Ok(());
+        }
+        self.login.start();
+        loop {
+            while let Some(change) = self.seat.change()? {
+                self.seat_changed(change)?;
+            }
+            let now = Instant::now();
+            self.doubt(now)?;
+            self.look_around(now)?;
+            self.pass_time(now)?;
+            self.take_steps()?;
+            self.show(now)?;
+            // Its answer may have been in what was read since.
+            if let Some(change) = self.seat.change()? {
+                self.seat_changed(change)?;
+                continue;
+            }
+            for source in self.poller.wait(self.deadline(now))? {
+                match source {
+                    DAEMON => {
+                        if !self.daemon_messages()? {
+                            return Ok(());
+                        }
+                    }
+                    WORKER => self.worker_message()?,
+                    // Asked at the beginning of each round.
+                    SEAT => {}
+                    INPUT => self.read_input()?,
+                    UDEV => {
+                        let news = self.watch.news();
+                        self.stale.cards |= news.cards;
+                        self.stale.monitors |= news.monitors;
+                    }
+                    ALARM => self.alarm_rang()?,
+                    card => self.screens.flipped(card)?,
+                }
+            }
+        }
+    }
+
+    // Whose turn it is
+
+    fn seat_changed(&mut self, change: SeatEvent) -> io::Result<()> {
+        match change {
+            SeatEvent::Enable => {
+                self.is_ours = true;
+                self.paused_until = None;
+                self.screens.forget();
+                // The first time, the picture comes first.
+                if let Some(input) = &mut self.input {
+                    input.resume()?;
+                }
+                // Somebody is here: they have switched to this VT.
+                self.wake();
+                self.move_clock()?;
+            }
+            SeatEvent::Disable => {
+                self.is_ours = false;
+                let ended = self.input.as_mut().map(Input::suspend).unwrap_or_default();
+                ended.into_iter().for_each(|happening| self.screens.input(happening));
+                // Now it is known why.
+                self.seat.was_robbed();
+                self.doubt_until = None;
+                // The VT does not change before that.
+                self.seat.give_up()?;
+                self.move_clock()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds out about a loss of the seat that nobody has mentioned.
+    fn doubt(&mut self, now: Instant) -> io::Result<()> {
+        if !self.is_ours || !self.seat.has_dead_devices() {
+            return Ok(());
+        }
+        if now < *self.doubt_until.get_or_insert(now + DOUBT) {
+            return Ok(());
+        }
+        self.doubt_until = None;
+        if self.seat.was_robbed() {
+            log!("the VT has changed and changed back");
+            self.seat_changed(SeatEvent::Disable)?;
+            self.seat_changed(SeatEvent::Enable)?;
+        }
+        Ok(())
+    }
+
+    fn open_input(&mut self) -> io::Result<()> {
+        let config = &self.config.input;
+        let num_lock = match config.numlock {
+            Numlock::On => true,
+            Numlock::Off => false,
+            Numlock::Keep => terminal::num_lock(io::stdin()).unwrap_or(false),
+        };
+        let language = Locale::name_for("LC_CTYPE");
+        let keyboard = Keyboard::new(&self.names, language.as_deref(), num_lock, config.repeat)
+            .ok_or_else(|| io::Error::other("there are no keyboard layouts"))?;
+        let input = Input::new(&self.seat, keyboard, config).during("opening the input devices")?;
+        self.poller.add(&input, Interest::Read, INPUT)?;
+        self.input = Some(input);
+        Ok(())
+    }
+
+    /// Somebody is here, so the screens are on. Returns whether they were off.
+    fn wake(&mut self) -> bool {
+        self.last_input = Instant::now();
+        let was_dark = std::mem::take(&mut self.is_dark);
+        if was_dark {
+            self.screens.forget();
+        }
+        was_dark
+    }
+
+    fn may_draw(&self, now: Instant) -> bool {
+        self.is_ours && !self.is_dark && self.paused_until.is_none_or(|until| now >= until)
+    }
+
+    /// Finds the cards and monitors that have come or gone.
+    fn look_around(&mut self, now: Instant) -> io::Result<()> {
+        // A dark monitor may pretend to be gone. It comes back with the light.
+        if !self.is_ours || self.is_dark {
+            return Ok(());
+        }
+        let has_waited = now >= self.hopes_until;
+        if self.stale.cards || (!self.screens.has_cards() && has_waited) {
+            let found = cards::find(&self.seat.name())?;
+            let nodes = cards::choose(&found, has_waited || self.screens.has_cards());
+            let had_cards = self.screens.has_cards();
+            self.screens.use_cards(&nodes);
+            self.stale = Stale { cards: false, monitors: false };
+            if self.screens.has_cards() {
+                self.screens.rescan(false);
+                if self.has_shown {
+                    self.screens.prepare_cursors();
+                }
+            } else if had_cards {
+                self.hopes_until = now + CARD_WAIT;
+            } else if has_waited {
+                return Err(io::Error::other("there is no graphics card that could drive a monitor"));
+            }
+        }
+        if std::mem::take(&mut self.stale.monitors) {
+            let before = self.screens.describe();
+            self.screens.rescan(true);
+            if self.has_shown {
+                self.screens.prepare_cursors();
+            }
+            let after = self.screens.describe();
+            if after != before {
+                log!("a monitor has come or gone, now there is {after}");
+            }
+        }
+        Ok(())
+    }
+
+    /// What happens because enough time has gone by.
+    fn pass_time(&mut self, now: Instant) -> io::Result<()> {
+        if !self.may_draw(now) {
+            return Ok(());
+        }
+        if let Some(input) = &mut self.input
+            && let Some(happening) = input.repeated(now)
+        {
+            self.last_input = now;
+            self.screens.input(happening);
+        }
+        if self.dark_at().is_some_and(|time| now >= time) {
+            self.is_dark = true;
+            self.screens.darken();
+            return self.move_clock();
+        }
+        // Not while it is dark: the text cursor blinks with this.
+        update_timers_and_animations();
+        Ok(())
+    }
+
+    /// When the screens are switched off. Not while a session starts.
+    fn dark_at(&self) -> Option<Instant> {
+        let after = Duration::from_secs(self.config.display.blank_after.into());
+        (!after.is_zero() && !self.is_leaving && self.has_shown).then(|| self.last_input + after)
+    }
+
+    fn alarm_rang(&mut self) -> io::Result<()> {
+        match self.alarm.read()? {
+            Some(Ring::Resumed) => {
+                log!("the computer has slept");
+                // Anything may have been plugged in meanwhile, and not every
+                // driver has the old picture.
+                self.screens.forget();
+                self.stale.monitors = true;
+                self.wake();
+                self.move_clock()
+            }
+            Some(Ring::Due | Ring::ClockSet) => self.move_clock(),
+            None => Ok(()),
+        }
+    }
+
+    /// Shows the time, and sets the alarm for when it changes. The clock
+    /// stands still while nobody can see it.
+    fn move_clock(&mut self) -> io::Result<()> {
+        if !self.is_ours || self.is_dark {
+            return self.alarm.set(None);
+        }
+        let now = SystemTime::now();
+        let config::Clock { time, date } = &self.config.clock;
+        self.view.time = self.formatter.format(time, now);
+        self.view.date = self.formatter.format(date, now);
+        self.alarm.set(Some(self.formatter.next_change(&[time, date], now)))
+    }
+
+    /// When there is something to do even if nothing happens.
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        let mut deadlines = [None; 7];
+        deadlines[6] = self.doubt_until;
+        if self.is_ours && !self.is_dark {
+            deadlines[0] = self.paused_until;
+            deadlines[1] = (!self.screens.has_cards()).then_some(self.hopes_until);
+        }
+        if self.may_draw(now) {
+            deadlines[2] = self.input.as_ref().and_then(|input| input.keyboard.next_repeat());
+            deadlines[3] = self.dark_at();
+            deadlines[4] = self.screens.deadline();
+            deadlines[5] = duration_until_next_timer_update().map(|duration| now + duration);
+            if self.screens.are_moving() {
+                deadlines[0] = Some(now + TICK);
+            }
+        }
+        if !self.requests.borrow().is_empty() {
+            return Some(now);
+        }
+        deadlines.into_iter().flatten().min()
+    }
+
+    // What is on the screens
+
+    fn show(&mut self, now: Instant) -> io::Result<()> {
+        self.login.show(&mut self.view);
+        if let Some(input) = &self.input {
+            self.view.layout = input.keyboard.layout();
+            self.view.caps_lock = input.keyboard.caps_lock();
+        }
+        self.screens.update(&self.view);
+        if self.may_draw(now) {
+            self.paused_until = match self.screens.draw(now) {
+                Drawn::All => None,
+                Drawn::Paused => Some(now + PAUSE),
+            };
+            self.screens.place_cursor();
+        }
+        if !self.has_shown && self.is_ours && self.screens.has_cards() && self.screens.are_ready() {
+            self.has_shown = true;
+            self.get_ready()?;
+        }
+        // If the screens are someone else's, nobody will see it anyway.
+        if self.is_leaving && (!self.may_draw(now) || self.screens.are_still()) {
+            self.is_leaving = false;
+            self.daemon.send(&FromGreeter::FarewellShown)?;
+        }
+        Ok(())
+    }
+
+    /// The first frame can be seen. Now for what is needed to use it.
+    fn get_ready(&mut self) -> io::Result<()> {
+        let first_frame = self.started.elapsed().as_millis();
+        self.open_input()?;
+        self.screens.prepare_cursors();
+        self.last_input = Instant::now();
+        let ready = self.started.elapsed().as_millis();
+        log!("first frame after {first_frame} ms, ready after {ready} ms, on {}", self.screens.describe());
+        self.daemon.send(&FromGreeter::FirstFrame)
+    }
+
+    // What the person does
+
+    fn read_input(&mut self) -> io::Result<()> {
+        let Some(input) = &mut self.input else { return Ok(()) };
+        for happening in input.happenings(Instant::now())? {
+            if let Happening::SwitchVt(vt) = happening {
+                if let Err(e) = self.seat.switch_vt(vt) {
+                    log!("switching to VT {vt}: {e}");
+                }
+                continue;
+            }
+            // A key that is released is no sign of life: it may be the one
+            // that was pressed before the screens went dark.
+            let is_end = matches!(happening, Happening::Release(_) | Happening::Lift);
+            if !is_end && self.wake() {
+                // Nobody has seen yet what the key would do.
+                self.input.iter_mut().for_each(|input| input.keyboard.stop_repeating());
+                self.move_clock()?;
+            } else {
+                self.screens.input(happening);
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what the themes have asked for, and what follows from it.
+    fn take_steps(&mut self) -> io::Result<()> {
+        if let Some(choices) = self.screens.choices() {
+            self.login.select(choices);
+        }
+        for request in self.requests.take() {
+            match (request, &mut self.input) {
+                (Request::NextLayout, Some(input)) => input.next_layout(),
+                (request, _) => self.login.request(request),
+            }
+        }
+        for step in self.login.steps() {
+            match step {
+                Step::Begin { attempt, user, session, clean } => {
+                    self.daemon.send(&FromGreeter::Begin { attempt, user, session, clean })?;
+                }
+                Step::Cancel => self.daemon.send(&FromGreeter::Cancel)?,
+                Step::HangUp => self.hang_up()?,
+                Step::Answer(answer) => {
+                    if let Some(worker) = &self.worker {
+                        // If it has just gone, the daemon is about to say so.
+                        let _ = worker.send(&Answer(answer.into()));
+                    }
+                }
+                Step::SayGoodbye => self.is_leaving = true,
+            }
+        }
+        Ok(())
+    }
+
+    // What the others say
+
+    /// Hears all that the daemon has said. False when the greeter's work is done.
+    fn daemon_messages(&mut self) -> io::Result<bool> {
+        loop {
+            match self.daemon.try_receive()? {
+                Received::Message(ToGreeter::Exit, _) | Received::Closed => return Ok(false),
+                Received::Message(ToGreeter::Ping, _) => self.daemon.send(&FromGreeter::Alive)?,
+                Received::Message(ToGreeter::Conversation { attempt }, descriptor) => {
+                    self.meet_worker(attempt, descriptor)?;
+                }
+                Received::Message(message, _) => self.login.daemon(message),
+                Received::Nothing => return Ok(true),
+            }
+        }
+    }
+
+    fn meet_worker(&mut self, attempt: u32, descriptor: Option<OwnedFd>) -> io::Result<()> {
+        let Some(descriptor) = descriptor.filter(|_| self.login.expects(attempt)) else { return Ok(()) };
+        self.hang_up()?;
+        let worker = Channel::from(Socket::from(descriptor));
+        self.poller.add(&worker, Interest::Read, WORKER)?;
+        self.worker = Some(worker);
+        Ok(())
+    }
+
+    fn worker_message(&mut self) -> io::Result<()> {
+        // It may have hung up since the poller saw something.
+        let Some(worker) = &self.worker else { return Ok(()) };
+        match worker.try_receive() {
+            Ok(Received::Message(prompt, _)) => self.login.prompt(prompt),
+            Ok(Received::Nothing) => {}
+            // What happens next is the daemon's to say.
+            Ok(Received::Closed) | Err(_) => self.hang_up()?,
+        }
+        Ok(())
+    }
+
+    fn hang_up(&mut self) -> io::Result<()> {
+        match self.worker.take() {
+            Some(worker) => self.poller.remove(worker.as_fd()),
+            None => Ok(()),
+        }
+    }
+}

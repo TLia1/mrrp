@@ -15,6 +15,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The last two are the keyboard tables that the tests read.
+  LIBRARIES: >-
+    libpam0g-dev libseat-dev libinput-dev libxkbcommon-dev libudev-dev libfontconfig-dev
+    xkb-data libx11-data
 
 jobs:
   lint:
@@ -22,6 +26,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install the libraries that mrrp-sys and mrrp-greeter link
+        run: sudo apt-get update && sudo apt-get install --yes $LIBRARIES
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -32,8 +38,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install libpam, which mrrp-sys links
-        run: sudo apt-get update && sudo apt-get install --yes libpam0g-dev
+      - name: Install the libraries that mrrp-sys and mrrp-greeter link
+        run: sudo apt-get update && sudo apt-get install --yes $LIBRARIES
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

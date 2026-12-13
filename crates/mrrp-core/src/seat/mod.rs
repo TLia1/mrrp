@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, DefaultSession, Environment};
-use crate::message::{FromGreeter, FromWorker, Login, Running, ToGreeter, ToWorker, VERSION};
+use crate::message::{FromGreeter, FromWorker, GreeterKind, Login, Running, ToGreeter, ToWorker, VERSION};
 use crate::session::SessionId;
 use crate::state::State;
 
@@ -36,12 +36,30 @@ const CRASH_DELAY: Duration = Duration::from_secs(2);
 /// How long the login screen may take to close when the service stops.
 const STOP_LIMIT: Duration = Duration::from_secs(2);
 
-/// A login screen that lasts this long works.
-const GREETER_WORKS: Duration = Duration::from_secs(10);
+/// How long a graphical login screen waits for the graphics card that the
+/// computer has started with: during boot, its driver may still be loading.
+pub const CARD_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a login screen in front may take to show something: the wait for
+/// the card, and then as long as for any other answer.
+const FIRST_FRAME_LIMIT: Duration = CARD_WAIT.saturating_add(ANSWER_LIMIT);
+
+/// How often a login screen in front is asked whether it is alive.
+const PING_EVERY: Duration = Duration::from_secs(5);
+
+/// How long it may take to answer, or to leave when it is told to.
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// So many graphical login screens that end by themselves without a login in
+/// between, and the text greeter takes their place.
+const GRAPHICAL_TRIES: u32 = 2;
+
+/// A text greeter that lasts this long works.
+const TEXT_WORKS: Duration = Duration::from_secs(10);
 
 /// So many that do not, one after the other, and it is better to give up:
 /// systemd tries again, and then starts a text login.
-const GREETER_TRIES: u32 = 3;
+const TEXT_TRIES: u32 = 3;
 
 /// How long to wait before another try, times the number of failures.
 const GREETER_PAUSE: Duration = Duration::from_millis(200);
@@ -78,7 +96,7 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Start a worker that runs the login screen, and send what follows to it.
-    StartGreeter(WorkerId),
+    StartGreeter(WorkerId, GreeterKind),
     /// Start a worker that talks to the login screen, if there is an attempt
     /// to connect it to. Without one, it asks nobody for a password.
     StartLogin {
@@ -162,6 +180,9 @@ pub struct Seat {
     workers: BTreeMap<WorkerId, Worker>,
     last_id: WorkerId,
     greeter: Option<Greeter>,
+    /// What the next login screen is, and what it should be.
+    greeter_kind: GreeterKind,
+    preferred_kind: GreeterKind,
     greeter_failures: u32,
     /// When to start the next login screen, if there is none.
     greeter_due: Option<Instant>,
@@ -185,9 +206,63 @@ pub struct Seat {
 struct Greeter {
     /// The worker that runs it.
     id: WorkerId,
+    kind: GreeterKind,
     since: Instant,
-    /// It has been told to exit.
-    leaving: bool,
+    fate: Fate,
+    /// It has shown something.
+    ready: bool,
+    /// None while its VT is in the background: nobody sees it there, and to
+    /// ask would wake it for nothing.
+    watch: Option<Watch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Somebody may be using it.
+    Stays,
+    /// Its work is done, and it has been told to exit. It is killed if it
+    /// has not by then.
+    Leaves { by: Option<Instant> },
+    /// It has been killed: it did not answer, or showed nothing.
+    Hangs,
+}
+
+/// How a login screen in front is kept an eye on. One that hangs is worse
+/// than none: it has the keyboard, and with it the keys that switch VTs.
+#[derive(Debug)]
+struct Watch {
+    since: Instant,
+    ping_at: Instant,
+    /// When it has to have answered the last ping.
+    answer_by: Option<Instant>,
+}
+
+impl Greeter {
+    /// Whether it hears what it is told.
+    fn listens(&self) -> bool {
+        self.fate == Fate::Stays
+    }
+
+    /// When it has to have done something, and what it fails to do.
+    fn limits(&self) -> impl Iterator<Item = (Instant, &'static str)> {
+        let exit = if let Fate::Leaves { by } = self.fate { by } else { None };
+        let watch = self.watch.as_ref().filter(|_| self.listens());
+        let frame = watch.filter(|_| !self.ready).map(|watch| watch.since + FIRST_FRAME_LIMIT);
+        let answer = watch.and_then(|watch| watch.answer_by);
+        [(exit, "does not leave"), (frame, "shows nothing"), (answer, "does not answer")]
+            .into_iter()
+            .filter_map(|(limit, what)| Some((limit?, what)))
+    }
+
+    /// What it has not done in time.
+    fn failure(&self, now: Instant) -> Option<&'static str> {
+        self.limits().find_map(|(limit, what)| (now >= limit).then_some(what))
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let ping = self.watch.as_ref().filter(|_| self.listens()).map(|watch| watch.ping_at);
+        self.limits().map(|(limit, _)| limit).chain(ping).min()
+    }
 }
 
 #[derive(Debug)]
@@ -273,7 +348,15 @@ enum Purpose {
 impl Seat {
     /// A seat without a login screen: the first [`Event::Time`] starts one.
     /// `at_boot` is whether an autologin is due.
-    pub fn new(vt: u32, front: u32, rules: Rules, remembered: State, at_boot: bool, now: Instant) -> Self {
+    pub fn new(
+        vt: u32,
+        front: u32,
+        greeter: GreeterKind,
+        rules: Rules,
+        remembered: State,
+        at_boot: bool,
+        now: Instant,
+    ) -> Self {
         let mut seat = Self {
             vt,
             front,
@@ -283,6 +366,8 @@ impl Seat {
             workers: BTreeMap::new(),
             last_id: 0,
             greeter: None,
+            greeter_kind: greeter,
+            preferred_kind: greeter,
             greeter_failures: 0,
             greeter_due: Some(now),
             postponed: None,
@@ -332,6 +417,7 @@ impl Seat {
             .chain(self.switch.as_ref().map(|switch| switch.ask_at))
             .chain(self.postponed.as_ref().map(|_| self.not_before))
             .chain(self.greeter_due)
+            .chain(self.greeter.as_ref().and_then(Greeter::deadline))
             .chain(self.stopping)
             .min()
     }
@@ -365,6 +451,7 @@ impl Seat {
                 _ => {}
             }
         }
+        self.watch_greeter();
         if self.stopping.is_some_and(|limit| self.greeter.is_none() || self.now >= limit) {
             self.act(Action::Exit);
         }
@@ -377,10 +464,13 @@ impl Seat {
         self.dismiss_greeter();
     }
 
-    /// The next login screen goes by the new rules. One that somebody may be
-    /// looking at is left alone.
+    /// The next login screen goes by the new rules, and gets another chance
+    /// to be the graphical one. One that somebody may be looking at is left
+    /// alone.
     fn on_rules(&mut self, rules: Rules) {
         self.rules = rules;
+        self.greeter_kind = self.preferred_kind;
+        self.greeter_failures = 0;
         if self.front != self.vt && self.switch.is_none() && self.attempt().is_none() && self.postponed.is_none() {
             self.dismiss_greeter();
         }
@@ -390,9 +480,9 @@ impl Seat {
 
     fn start_greeter(&mut self) {
         self.greeter_due = None;
-        let id = self.new_worker(Stage::Greeter, false);
-        self.greeter = Some(Greeter { id, since: self.now, leaving: false });
-        self.act(Action::StartGreeter(id));
+        let (id, kind) = (self.new_worker(Stage::Greeter, false), self.greeter_kind);
+        self.greeter = Some(Greeter { id, kind, since: self.now, fate: Fate::Stays, ready: false, watch: None });
+        self.act(Action::StartGreeter(id, kind));
         let remembered = if self.rules.remember { self.remembered.for_message() } else { State::default() };
         self.tell_greeter(ToGreeter::Hello { version: VERSION, remembered });
         if let Some(message) = self.untold.take() {
@@ -403,9 +493,34 @@ impl Seat {
     /// Ends the login screen: its work is done. A new one follows, which
     /// knows nothing of what was typed into this one.
     fn dismiss_greeter(&mut self) {
-        if let Some(greeter) = self.greeter.as_mut().filter(|greeter| !greeter.leaving) {
-            greeter.leaving = true;
+        let by = Some(self.now + ANSWER_LIMIT);
+        if let Some(greeter) = self.greeter.as_mut().filter(|greeter| greeter.listens()) {
+            greeter.fate = Fate::Leaves { by };
             self.act(Action::TellGreeter(ToGreeter::Exit));
+        }
+    }
+
+    /// Asks the login screen whether it is alive, and kills it if it is not.
+    fn watch_greeter(&mut self) {
+        let (now, in_front) = (self.now, self.front == self.vt);
+        let Some(greeter) = &mut self.greeter else { return };
+        if !in_front {
+            greeter.watch = None;
+        }
+        if let Some(what) = greeter.failure(now) {
+            let id = greeter.id;
+            greeter.fate = if greeter.listens() { Fate::Hangs } else { Fate::Leaves { by: None } };
+            self.log(format!("the login screen {what}, killing it"));
+            return self.act(Action::TellWorker(id, ToWorker::KillGreeter));
+        }
+        if !in_front || !greeter.listens() {
+            return;
+        }
+        let watch = greeter.watch.get_or_insert(Watch { since: now, ping_at: now, answer_by: None });
+        if now >= watch.ping_at {
+            watch.ping_at = now + PING_EVERY;
+            watch.answer_by.get_or_insert(now + ANSWER_LIMIT);
+            self.tell_greeter(ToGreeter::Ping);
         }
     }
 
@@ -417,25 +532,36 @@ impl Seat {
         if self.stopping.is_some() {
             return;
         }
-        if greeter.leaving || self.now >= greeter.since + GREETER_WORKS {
+        if let Fate::Leaves { .. } = greeter.fate {
             self.greeter_failures = 0;
-        }
-        if greeter.leaving {
             self.greeter_due = Some(self.now);
             return;
         }
-        self.greeter_failures += 1;
-        if self.greeter_failures >= GREETER_TRIES {
-            return self.act(Action::GiveUp(format!("the login screen has failed {GREETER_TRIES} times in a row")));
+        if greeter.kind == GreeterKind::Text && self.now >= greeter.since + TEXT_WORKS {
+            self.greeter_failures = 0;
         }
-        self.log("the login screen ended by itself, starting it again");
-        self.greeter_due = Some(self.now + GREETER_PAUSE * self.greeter_failures);
+        self.greeter_failures += 1;
+        match greeter.kind {
+            GreeterKind::Graphical if greeter.fate == Fate::Hangs || self.greeter_failures >= GRAPHICAL_TRIES => {
+                self.log("the graphical login screen does not work here, using the text greeter until the next reload");
+                self.greeter_kind = GreeterKind::Text;
+                self.greeter_failures = 0;
+                self.greeter_due = Some(self.now);
+            }
+            GreeterKind::Text if self.greeter_failures >= TEXT_TRIES => {
+                self.act(Action::GiveUp(format!("the login screen has failed {TEXT_TRIES} times in a row")));
+            }
+            _ => {
+                self.log("the login screen ended by itself, starting it again");
+                self.greeter_due = Some(self.now + GREETER_PAUSE * self.greeter_failures);
+            }
+        }
     }
 
     /// Without a login screen, or with one that does not listen, things go
     /// on: nothing here depends on it.
     fn tell_greeter(&mut self, message: ToGreeter) {
-        if self.greeter.as_ref().is_some_and(|greeter| !greeter.leaving) {
+        if self.greeter.as_ref().is_some_and(Greeter::listens) {
             self.act(Action::TellGreeter(message));
         }
     }
@@ -444,7 +570,7 @@ impl Seat {
     /// soon as there is one to say it.
     fn tell_failure(&mut self, reason: String, log: Vec<String>) {
         let message = ToGreeter::Failed { reason, log };
-        if self.greeter.as_ref().is_some_and(|greeter| !greeter.leaving) {
+        if self.greeter.as_ref().is_some_and(Greeter::listens) {
             self.act(Action::TellGreeter(message));
         } else {
             self.untold = Some(message);
@@ -452,14 +578,22 @@ impl Seat {
     }
 
     fn on_greeter(&mut self, id: WorkerId, message: FromGreeter) {
-        let Some(greeter) = self.greeter.as_ref().filter(|greeter| greeter.id == id && !greeter.leaving) else {
+        let Some(greeter) = self.greeter.as_mut().filter(|greeter| greeter.id == id && greeter.listens()) else {
             return;
         };
+        // Whatever it says, it is alive.
+        if let Some(watch) = &mut greeter.watch {
+            watch.answer_by = None;
+        }
         match message {
             FromGreeter::FirstFrame => {
-                let took = self.now.duration_since(greeter.since).as_millis();
+                greeter.ready = true;
+                // One that started in the background had to wait for its turn.
+                let since = greeter.watch.as_ref().map_or(greeter.since, |watch| watch.since);
+                let took = self.now.duration_since(since).as_millis();
                 self.log(format!("the login screen is ready after {took} ms"));
             }
+            FromGreeter::Alive => {}
             FromGreeter::Begin { attempt, user, session, clean } => {
                 let environment = if clean { Environment::Clean } else { self.rules.environment };
                 let login = Login { user, session: Some(session), environment, allow_root: self.rules.allow_root };
@@ -639,7 +773,7 @@ impl Seat {
         let starting = ToGreeter::Starting { session: session.to_string() };
         self.log(format!("{user} is logging in to {session} on VT {vt}"));
         // Nobody says goodbye where nobody is.
-        let farewell = self.greeter.as_ref().is_none_or(|greeter| greeter.leaving);
+        let farewell = self.greeter.as_ref().is_none_or(|greeter| !greeter.listens());
         self.tell_greeter(starting);
         self.act(Action::TellWorker(id, ToWorker::OpenSession { vt }));
         let farewell_by = self.now + FAREWELL_LIMIT;

@@ -1,0 +1,3 @@
+# A scenario cannot unplug a monitor, so it changes what the kernel believes
+# and sends this event. A driver would have added the property itself.
+ACTION=="change", SUBSYSTEM=="drm", KERNEL=="card[0-9]*", ENV{HOTPLUG}="1"

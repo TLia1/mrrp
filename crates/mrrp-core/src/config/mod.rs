@@ -17,7 +17,7 @@ use toml::Spanned;
 use toml::de::DeValue;
 
 use reader::{Mistake, Section, Value, Word};
-pub use reader::{Place, Problem, Severity};
+pub use reader::{Place, Problem, Severity, summary};
 
 use crate::session::{Kind, Session, SessionId};
 
@@ -559,6 +559,16 @@ mod tests {
         let mut config = Config::default();
         let problems = config.apply(Path::new("/etc/mrrp/mrrp.toml"), text);
         (config, problems.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    fn the_worst_problem_is_shown() {
+        let mut config = Config::default();
+        assert_eq!(summary(&[]), None);
+        let problems = config.apply(Path::new("/etc/mrrp/mrrp.toml"), "[users]\nhidden = []\nmin_uid = \"x\"\n");
+        let line = summary(&problems).unwrap();
+        assert!(line.starts_with("mrrp.toml:3:11 ") && line.contains("and 1 more"), "{line}");
+        assert!(!summary(&problems[..1]).unwrap().contains("more"));
     }
 
     fn session(id: &str) -> SessionId {

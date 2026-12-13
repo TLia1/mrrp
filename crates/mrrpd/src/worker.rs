@@ -13,9 +13,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use mrrp_core::config::{Config, Environment};
-use mrrp_core::message::{Answer, FromWorker, Job, Login, Prompt, Running, ToWorker, VERSION};
+use mrrp_core::message::{Answer, FromWorker, GreeterKind, Job, Login, Prompt, Running, ToWorker, VERSION};
 use mrrp_core::seat::SETTLING;
 use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session, SessionId};
+use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::pam::{self, Account, Question, Transaction};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::process::{self, Ending, Setup};
@@ -23,9 +24,7 @@ use mrrp_sys::signals::{self, Signals};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::user::User;
 use mrrp_sys::vt::{Display, Switching, Vt};
-
-use crate::During;
-use crate::channel::{Channel, Received};
+use mrrp_sys::{During, log};
 
 /// The PAM services, each a file in `/etc/pam.d`.
 const LOGIN_RULES: &str = "mrrp";
@@ -39,12 +38,16 @@ const GREETER_USER: &str = "mrrp";
 const SESSION_LOG: &str = "mrrp-session";
 const GREETER_LOG: &str = "mrrp-greeter";
 
-/// Builds the session's environment, next to this program.
+/// Builds the session's environment.
 const LAUNCHER: &str = "mrrp-exec";
 
-/// Where a program is when its file has been replaced is where the new one is.
-fn launcher() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name(LAUNCHER))
+/// Draws the login screen.
+const GRAPHICAL_GREETER: &str = "mrrp-greeter";
+
+/// A program that is installed next to this one. If this one's file has been
+/// replaced, that is where the new ones are, too.
+fn neighbour(name: &str) -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(name))
 }
 
 /// How often a VT that logind resets at the same time is looked at.
@@ -71,7 +74,7 @@ pub fn run() -> io::Result<()> {
     match (job, socket.map(Socket::from)) {
         (Job::Login(login), Some(socket)) => worker.login(&login, Some(socket.into())),
         (Job::Autologin(login), None) => worker.login(&login, None),
-        (Job::Greeter { vt }, Some(socket)) => worker.greeter(vt, socket),
+        (Job::Greeter { vt, kind }, Some(socket)) => worker.greeter(vt, kind, socket),
         (job, _) => Err(io::Error::other(format!("the socket is missing, or one too many: {job:?}"))),
     }
 }
@@ -192,14 +195,14 @@ impl Worker {
     }
 
     /// Runs the login screen in a session of its own.
-    fn greeter(&mut self, vt: u32, socket: Socket) -> io::Result<()> {
+    fn greeter(&mut self, vt: u32, kind: GreeterKind, socket: Socket) -> io::Result<()> {
         if !process::has_pam_rules(GREETER_RULES) {
             return self.fail(format!("/etc/pam.d/{GREETER_RULES} is missing"));
         }
         let Some(user) = User::by_name(GREETER_USER).during("looking up the login screen's user")? else {
             return self.fail(format!("there is no user called {GREETER_USER}"));
         };
-        let vt = match prepare_text_vt(vt) {
+        let vt = match prepare_greeter_vt(vt, kind) {
             Ok(vt) => vt,
             Err(e) => return self.fail(format!("preparing VT {vt}: {e}")),
         };
@@ -212,10 +215,18 @@ impl Worker {
             return self.fail(e);
         }
 
-        let mut command = Command::new(process::THIS_PROGRAM);
-        command.arg0("mrrpd").arg("text-greeter").stderr(Stdio::null());
-        command.stdin(vt.try_clone()?).stdout(vt.try_clone()?);
+        let mut command = match kind {
+            GreeterKind::Graphical => Command::new(neighbour(GRAPHICAL_GREETER)?),
+            GreeterKind::Text => {
+                let mut command = Command::new(process::THIS_PROGRAM);
+                command.arg0("mrrpd").arg("text-greeter");
+                command
+            }
+        };
+        command.stdin(vt.try_clone()?).stdout(vt.try_clone()?).stderr(Stdio::null());
         set_environment(&mut command, &mut pam, &user, None);
+        // There is no other way to the devices, and no need to look for one.
+        command.env("LIBSEAT_BACKEND", "logind");
         process::pass_socket(&mut command, socket)?;
         let setup = Setup { user: &user, allow_root: false, terminal: &vt, log_name: GREETER_LOG, output_too: false };
         let how = match process::spawn_as(command, setup) {
@@ -322,6 +333,7 @@ impl Worker {
             }
             match self.wait(None)? {
                 Wake::Signal(signals::TERMINATE | signals::HANG_UP) => process::terminate(child)?,
+                Wake::Daemon(ToWorker::KillGreeter) => child.kill()?,
                 Wake::Signal(signal) => {
                     if let Some(vt) = vt {
                         self.answer_kernel(vt, signal);
@@ -558,7 +570,7 @@ fn open_session(pam: &mut Transaction, user: &User, seat: &Seat<'_>) -> Result<(
 /// Starts the session by way of `mrrp-exec`, which runs as the user and
 /// reads what only they may read.
 fn start_session(session: &Session, login: &Login, user: &User, pam: &mut Transaction, vt: &Vt) -> io::Result<Child> {
-    let mut command = Command::new(launcher()?);
+    let mut command = Command::new(neighbour(LAUNCHER)?);
     match login.environment {
         Environment::LoginShell => {}
         Environment::Profile => drop(command.arg("profile")),
@@ -593,14 +605,18 @@ fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, se
     command.env_clear().envs(variables);
 }
 
-/// Takes a VT for the text greeter. It may come from a login screen that
-/// crashed, in any state.
-fn prepare_text_vt(number: u32) -> io::Result<Vt> {
+/// Takes a VT for a login screen. It may come from one that crashed, in any
+/// state. The graphical one finds nothing on it that could flash up, and
+/// logind puts it into graphics mode.
+fn prepare_greeter_vt(number: u32, kind: GreeterKind) -> io::Result<Vt> {
     let vt = Vt::open(number)?;
     log!("VT {number}: text mode, the kernel switches");
     vt.set_display(Display::Text)?;
     vt.set_switching(Switching::Auto)?;
-    vt.reset_text()?;
+    match kind {
+        GreeterKind::Graphical => vt.blank()?,
+        GreeterKind::Text => vt.reset_text()?,
+    }
     Ok(vt)
 }
 

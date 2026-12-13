@@ -2,11 +2,18 @@
 
 A display manager for Linux: it draws the login screen, checks who you are, starts your session and gets out of the way. Themes can look like anything, and almost nothing stays in memory while you work.
 
-**Status: M2, configuration, users and sessions.** A text prompt offers the users and Wayland sessions that are installed and starts one properly, with the variables from the user's login shell. [`mrrp.toml`](packaging/mrrp.toml) has the settings, and `mrrp check` finds mistakes in it. There is no graphical login screen yet. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
+**Status: M3, the graphical login screen.** It draws on every monitor without an X server or a compositor, offers the users and Wayland sessions that are installed, and starts one properly, with the variables from the user's login shell. There is one built-in theme. [`mrrp.toml`](packaging/mrrp.toml) has the settings, and `mrrp check` finds mistakes in it. If the graphics fail, a text prompt takes over. So far, all of this has only been tried in a virtual machine. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
 
 ## Developing
 
-You need Rust (rustup picks the version), libpam with its headers (`pam` on Arch, `libpam0g-dev` on Debian), QEMU, `zstd`, the static C library (part of `glibc` on Arch) and access to `/dev/kvm`. The scenarios log in to Mango, so it must be installed. Nothing here needs root, and nothing is installed.
+You need Rust (rustup picks the version), and these libraries with their headers:
+
+| System | Packages |
+| --- | --- |
+| Arch | `pam`, `seatd`, `libinput`, `libxkbcommon`, `systemd-libs`, `fontconfig` |
+| Debian, Ubuntu | `libpam0g-dev`, `libseat-dev`, `libinput-dev`, `libxkbcommon-dev`, `libudev-dev`, `libfontconfig-dev` |
+
+For the virtual machine, you also need QEMU, `zstd`, the static C library (part of `glibc` on Arch) and access to `/dev/kvm`. The scenarios log in to Mango, so it must be installed. Nothing here needs root, and nothing is installed.
 
 A root shell in the VM, in this terminal:
 

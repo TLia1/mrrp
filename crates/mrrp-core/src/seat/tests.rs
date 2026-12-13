@@ -9,6 +9,8 @@ use super::*;
 
 const LOGIN_VT: u32 = 1;
 
+use GreeterKind::{Graphical, Text};
+
 /// A session that Mrrp has not started.
 const FOREIGN_VT: u32 = 2;
 const FOREIGN_USER: &str = "carol";
@@ -66,6 +68,19 @@ enum Showing {
     Goodbye,
 }
 
+/// The login screen, as the person in front of it and the kernel see it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Screen {
+    /// The worker that runs it.
+    id: WorkerId,
+    kind: GreeterKind,
+    showing: Showing,
+    /// It has drawn something. It can only do that in front.
+    drawn: bool,
+    /// It hears nothing, says nothing and does nothing.
+    frozen: bool,
+}
+
 struct World {
     seat: Seat,
     now: Instant,
@@ -75,7 +90,7 @@ struct World {
     workers: BTreeMap<WorkerId, (Doing, String)>,
     /// The VTs of desktops whose worker has crashed. They go on without it.
     orphans: Vec<u32>,
-    greeter: Option<(WorkerId, Showing)>,
+    greeter: Option<Screen>,
     attempts: u32,
     reuse: bool,
     /// PAM's delay, as a person would time it.
@@ -90,10 +105,14 @@ struct World {
 
 impl World {
     fn new(rules: Rules, at_boot: bool) -> Self {
+        Self::with(Graphical, rules, at_boot)
+    }
+
+    fn with(kind: GreeterKind, rules: Rules, at_boot: bool) -> Self {
         let now = Instant::now();
         let reuse = rules.reuse;
         let mut world = Self {
-            seat: Seat::new(LOGIN_VT, LOGIN_VT, rules, State::default(), at_boot, now),
+            seat: Seat::new(LOGIN_VT, LOGIN_VT, kind, rules, State::default(), at_boot, now),
             now,
             front: LOGIN_VT,
             wanted: None,
@@ -128,9 +147,9 @@ impl World {
     /// Does what the seat wants, if it may want that.
     fn perform(&mut self, action: Action, answers: &mut Vec<Event>) {
         match action {
-            Action::StartGreeter(id) => {
+            Action::StartGreeter(id, kind) => {
                 assert!(self.greeter.is_none(), "two login screens");
-                self.greeter = Some((id, Showing::Name));
+                self.greeter = Some(Screen { id, kind, showing: Showing::Name, drawn: false, frozen: false });
                 self.workers.insert(id, (Doing::Greeter, String::new()));
             }
             Action::StartLogin { worker, attempt, login } => {
@@ -139,15 +158,15 @@ impl World {
                 };
                 assert!(!self.workers.values().any(|(doing, _)| busy(doing)), "two logins at a time");
                 assert!(self.now >= self.no_attempt_before, "an attempt before PAM's delay is over");
-                if let (Some(attempt), Some((_, showing))) = (attempt, &mut self.greeter)
-                    && *showing == Showing::Waiting(attempt)
+                if let (Some(attempt), Some(screen)) = (attempt, &mut self.greeter)
+                    && screen.showing == Showing::Waiting(attempt)
                 {
-                    *showing = Showing::Password(worker);
+                    screen.showing = Showing::Password(worker);
                 }
                 let user = login.user.clone();
                 self.workers.insert(worker, (Doing::Asking(login), user));
             }
-            Action::TellGreeter(message) => self.greeter_hears(message),
+            Action::TellGreeter(message) => answers.extend(self.greeter_hears(message)),
             Action::TellWorker(id, message) => self.worker_hears(id, &message),
             Action::Kill(id) => {
                 let doing = self.workers.get_mut(&id).map(|(doing, _)| doing).expect("it is there");
@@ -181,7 +200,7 @@ impl World {
         }
     }
 
-    fn greeter_hears(&mut self, message: ToGreeter) {
+    fn greeter_hears(&mut self, message: ToGreeter) -> Option<Event> {
         if message == ToGreeter::Exit {
             let settled = self
                 .workers
@@ -190,15 +209,23 @@ impl World {
             let returned = self.front == FOREIGN_VT || self.orphans.contains(&self.front);
             assert!(settled || returned || self.may_leave, "the login screen must leave too early: {:?}", self.workers);
         }
-        let (id, showing) = self.greeter.as_mut().expect("somebody to talk to");
+        let screen = self.greeter.as_mut().expect("somebody to talk to");
+        if screen.frozen {
+            return None;
+        }
         match message {
             ToGreeter::Hello { .. } => {}
             ToGreeter::Conversation { .. } => unreachable!("the seat does not see sockets"),
-            ToGreeter::Starting { .. } => *showing = Showing::Goodbye,
-            ToGreeter::Failed { .. } => *showing = Showing::Name,
-            ToGreeter::Autologin { .. } => *showing = Showing::Waiting(0),
-            ToGreeter::Exit => self.workers.get_mut(id).expect("it runs").0 = Doing::Exiting,
+            ToGreeter::Starting { .. } => screen.showing = Showing::Goodbye,
+            ToGreeter::Failed { .. } => screen.showing = Showing::Name,
+            ToGreeter::Autologin { .. } => screen.showing = Showing::Waiting(0),
+            ToGreeter::Exit => self.workers.get_mut(&screen.id).expect("it runs").0 = Doing::Exiting,
+            ToGreeter::Ping => {
+                assert_eq!(self.front, LOGIN_VT, "woken where nobody sees it");
+                return Some(Event::Greeter(screen.id, FromGreeter::Alive));
+            }
         }
+        None
     }
 
     fn worker_hears(&mut self, id: WorkerId, message: &ToWorker) {
@@ -219,6 +246,11 @@ impl World {
             (ToWorker::Release, Doing::Ended(vt)) => {
                 let stuck = self.waiting_for_login_vt.is_some_and(|since| self.now >= since + SWITCH_LIMIT);
                 assert!(self.front != *vt || stuck, "the console of VT {vt} is seen");
+                Doing::Exiting
+            }
+            (ToWorker::KillGreeter, Doing::Greeter) => {
+                let screen = self.greeter.expect("there is one to kill");
+                assert!(screen.frozen || !screen.drawn, "killed although it works");
                 Doing::Exiting
             }
             (_, Doing::Exiting) => Doing::Exiting,
@@ -258,7 +290,7 @@ impl World {
             self.orphans.push(vt);
             self.may_leave = true;
         }
-        if self.greeter.as_ref().is_some_and(|(greeter, _)| *greeter == id) {
+        if self.greeter.is_some_and(|screen| screen.id == id) {
             self.greeter = None;
         }
         self.tell(Event::Gone(id, "signal 11".to_owned()));
@@ -268,7 +300,7 @@ impl World {
     /// Lets a worker take the next step, the good one or another.
     fn work(&mut self, id: WorkerId, goes_well: bool) {
         let Some((doing, user)) = self.workers.get(&id).cloned() else { return };
-        let has_login_screen = self.greeter.is_some_and(|(_, showing)| showing == Showing::Password(id));
+        let has_login_screen = self.greeter.is_some_and(|screen| screen.showing == Showing::Password(id));
         let (next, message) = match doing {
             Doing::Asking(login) if goes_well => {
                 // As logind sees it: a session that has just ended counts.
@@ -296,42 +328,63 @@ impl World {
                 (Doing::Ended(vt), FromWorker::Ended { how: "exit status 0".to_owned() })
             }
             Doing::Exiting => return self.end(id),
-            Doing::Greeter | Doing::Accepted | Doing::Open(_) | Doing::Desktop { .. } | Doing::Ended(_) => return,
+            Doing::Greeter => return self.draw(),
+            Doing::Accepted | Doing::Open(_) | Doing::Desktop { .. } | Doing::Ended(_) => return,
         };
         let refused = matches!(message, FromWorker::Denied { .. });
         self.workers.get_mut(&id).expect("it is there").0 = next;
         self.tell(Event::Worker(id, message));
-        if refused && let Some((_, showing)) = &mut self.greeter {
+        if refused && let Some(screen) = &mut self.greeter {
             // The worker tells the login screen, which asks for the same user.
-            *showing = Showing::Name;
+            screen.showing = Showing::Name;
             self.begin("alice");
         }
     }
 
-    fn begin(&mut self, user: &str) {
-        let Some((id, showing)) = &mut self.greeter else { return };
-        if *showing == Showing::Goodbye || self.workers[id].0 != Doing::Greeter {
-            return;
+    /// The login screen, if it can do anything at all.
+    fn screen(&mut self) -> Option<&mut Screen> {
+        let workers = &self.workers;
+        self.greeter.as_mut().filter(|screen| !screen.frozen && workers[&screen.id].0 == Doing::Greeter)
+    }
+
+    fn draw(&mut self) {
+        // A console can be written to at any time.
+        let in_front = self.front == LOGIN_VT;
+        if let Some(screen) = self.screen().filter(|screen| !screen.drawn && (in_front || screen.kind == Text)) {
+            screen.drawn = true;
+            let id = screen.id;
+            self.tell(Event::Greeter(id, FromGreeter::FirstFrame));
         }
-        self.attempts += 1;
-        *showing = Showing::Waiting(self.attempts);
-        let begin =
-            FromGreeter::Begin { attempt: self.attempts, user: user.to_owned(), session: id_of_mango(), clean: false };
-        let id = *id;
+    }
+
+    fn begin(&mut self, user: &str) {
+        let attempt = self.attempts + 1;
+        let Some(screen) = self.screen().filter(|screen| screen.showing != Showing::Goodbye) else { return };
+        screen.showing = Showing::Waiting(attempt);
+        let id = screen.id;
+        self.attempts = attempt;
+        let begin = FromGreeter::Begin { attempt, user: user.to_owned(), session: id_of_mango(), clean: false };
         self.tell(Event::Greeter(id, begin));
     }
 
     fn cancel(&mut self) {
-        if let Some((id, showing @ (Showing::Waiting(_) | Showing::Password(_)))) = &mut self.greeter {
-            *showing = Showing::Name;
-            let id = *id;
+        let waits = |screen: &&mut Screen| matches!(screen.showing, Showing::Waiting(_) | Showing::Password(_));
+        if let Some(screen) = self.screen().filter(waits) {
+            screen.showing = Showing::Name;
+            let id = screen.id;
             self.tell(Event::Greeter(id, FromGreeter::Cancel));
         }
     }
 
     fn say_goodbye(&mut self) {
-        if let Some((id, Showing::Goodbye)) = self.greeter {
+        if let Some(&mut Screen { id, showing: Showing::Goodbye, .. }) = self.screen() {
             self.tell(Event::Greeter(id, FromGreeter::FarewellShown));
+        }
+    }
+
+    fn freeze(&mut self) {
+        if let Some(screen) = self.screen() {
+            screen.frozen = true;
         }
     }
 
@@ -344,14 +397,16 @@ impl World {
 
     /// From here on everything works, and nobody does anything new.
     fn calm_down(&mut self) {
-        for _ in 0..200 {
+        // Long enough to notice one login screen after the other that hangs.
+        for _ in 0..400 {
             if let Some(vt) = self.wanted.take() {
                 self.come_to_front(vt);
             }
             self.say_goodbye();
             for id in self.workers.keys().copied().collect::<Vec<_>>() {
-                let password = self.greeter.is_some_and(|(_, showing)| showing == Showing::Password(id));
-                if !password {
+                // Nobody types the password, also if the login screen hangs.
+                let asks = matches!(self.workers.get(&id), Some((Doing::Asking(_), _)));
+                if !asks || self.greeter.is_none_or(|screen| screen.showing != Showing::Password(id)) {
                     self.work(id, true);
                 }
             }
@@ -366,15 +421,19 @@ impl World {
         }
         let on_desktop =
             self.workers.values().any(|(doing, _)| matches!(doing, Doing::Desktop { vt, .. } if *vt == self.front));
-        let (id, showing) = self.greeter.expect("there is always a login screen");
-        assert_eq!(self.workers[&id].0, Doing::Greeter);
-        match showing {
+        let screen = self.greeter.expect("there is always a login screen");
+        assert_eq!(self.workers[&screen.id].0, Doing::Greeter);
+        let in_front = self.front == LOGIN_VT;
+        assert!(!in_front || screen.drawn && !screen.frozen, "the login screen hangs: {screen:?}");
+        match screen.showing {
+            // It is asked as soon as somebody goes there.
+            _ if screen.frozen => {}
             Showing::Name => {}
             Showing::Password(worker) => assert!(
                 matches!(self.workers.get(&worker), Some((Doing::Asking(_), _))),
                 "the login screen waits for a worker that is not there"
             ),
-            Showing::Waiting(_) | Showing::Goodbye => panic!("the login screen is stuck at {showing:?}"),
+            Showing::Waiting(_) | Showing::Goodbye => panic!("the login screen is stuck: {screen:?}"),
         }
         assert!(
             on_desktop
@@ -461,10 +520,10 @@ fn logging_in_again_returns_to_the_session() {
     world.log_in("bob");
     assert_eq!((world.front, world.desktops()), (4, vec![(3, "alice"), (4, "bob")]));
     world.come_to_front(LOGIN_VT);
-    let (old_greeter, _) = world.greeter.unwrap();
+    let old_greeter = world.greeter.unwrap().id;
     world.log_in("alice");
     assert_eq!((world.front, world.desktops()), (3, vec![(3, "alice"), (4, "bob")]));
-    assert_ne!(world.greeter.unwrap().0, old_greeter, "what was typed is still there");
+    assert_ne!(world.greeter.unwrap().id, old_greeter, "what was typed is still there");
     assert_eq!(world.saved.as_ref().unwrap().last_user.as_deref(), Some("alice"));
 
     world.come_to_front(LOGIN_VT);
@@ -500,7 +559,7 @@ fn an_ended_session_is_no_place_to_return_to() {
     world.wanted = None;
     world.calm_down();
     world.expect_a_way_on();
-    assert_eq!((world.front, world.greeter.unwrap().1), (LOGIN_VT, Showing::Name));
+    assert_eq!((world.front, world.greeter.unwrap().showing), (LOGIN_VT, Showing::Name));
 }
 
 #[test]
@@ -539,14 +598,14 @@ fn autologin_does_not_go_round_in_circles() {
 #[test]
 fn an_autologin_can_be_stopped_and_does_not_need_a_login_screen() {
     let mut world = World::new(autologin(true), true);
-    assert_eq!(world.greeter.unwrap().1, Showing::Waiting(0));
+    assert_eq!(world.greeter.unwrap().showing, Showing::Waiting(0));
     world.cancel();
     world.calm_down();
     world.expect_a_way_on();
     assert_eq!((world.front, world.desktops()), (LOGIN_VT, vec![]));
 
     let mut world = World::new(autologin(false), true);
-    world.end(world.greeter.unwrap().0);
+    world.end(world.greeter.unwrap().id);
     world.calm_down();
     assert_eq!(world.desktops().len(), 1);
 }
@@ -556,10 +615,10 @@ fn an_autologin_unlocks_nothing() {
     for rules in [rules(), autologin(true)] {
         let now = Instant::now();
         let without_password = rules.autologin.is_some();
-        let mut seat = Seat::new(LOGIN_VT, LOGIN_VT, rules, State::default(), true, now);
+        let mut seat = Seat::new(LOGIN_VT, LOGIN_VT, Graphical, rules, State::default(), true, now);
         let mut actions = seat.on(Event::Time, now);
         if !without_password {
-            let Action::StartGreeter(greeter) = actions[0] else { panic!("{actions:?}") };
+            let Action::StartGreeter(greeter, _) = actions[0] else { panic!("{actions:?}") };
             let begin = FromGreeter::Begin { attempt: 1, user: "alice".into(), session: id_of_mango(), clean: false };
             actions = seat.on(Event::Greeter(greeter, begin), now);
         }
@@ -578,15 +637,16 @@ fn an_autologin_unlocks_nothing() {
 #[test]
 fn new_rules_wait_for_a_login_screen_that_is_in_use() {
     let mut world = World::new(rules(), false);
-    let first = world.greeter;
+    let greeter = |world: &World| world.greeter.unwrap().id;
+    let first = greeter(&world);
     world.read_rules_again(rules());
     world.calm_down();
-    assert_eq!(world.greeter, first);
+    assert_eq!(greeter(&world), first);
     world.log_in("alice");
-    let waiting = world.greeter;
+    let waiting = greeter(&world);
     world.read_rules_again(rules());
     world.calm_down();
-    assert_ne!(world.greeter, waiting);
+    assert_ne!(greeter(&world), waiting);
 }
 
 #[test]
@@ -596,7 +656,7 @@ fn stopping_leaves_the_sessions_alone() {
     world.may_leave = true;
     world.tell(Event::Stop);
     assert_eq!(world.over, None);
-    world.end(world.greeter.unwrap().0);
+    world.end(world.greeter.unwrap().id);
     assert_eq!(world.over, Some(Action::Exit));
     assert_eq!(world.desktops().len(), 1);
 
@@ -609,14 +669,104 @@ fn stopping_leaves_the_sessions_alone() {
 }
 
 #[test]
-fn a_login_screen_that_always_fails_ends_the_daemon() {
-    let mut world = World::new(rules(), false);
-    for _ in 0..GREETER_TRIES {
+fn a_text_greeter_that_always_fails_ends_the_daemon() {
+    let mut world = World::with(Text, rules(), false);
+    for _ in 0..TEXT_TRIES {
         assert_eq!(world.over, None);
-        world.end(world.greeter.unwrap().0);
+        world.end(world.greeter.unwrap().id);
         world.pass(Duration::from_secs(1));
     }
     assert!(matches!(world.over, Some(Action::GiveUp(_))));
+}
+
+#[test]
+fn a_graphical_login_screen_that_crashes_twice_makes_room_for_the_text_greeter() {
+    let mut world = World::new(rules(), false);
+    let kind = |world: &World| world.greeter.unwrap().kind;
+    // However long each has lasted: it may be the password that does it.
+    for expected in [Graphical, Graphical, Text] {
+        world.calm_down();
+        assert_eq!(kind(&world), expected);
+        world.expect_a_way_on();
+        if expected == Graphical {
+            world.end(world.greeter.unwrap().id);
+        }
+    }
+    // It stays, also after it was used, until somebody has repaired something.
+    world.log_in("alice");
+    assert_eq!(kind(&world), Text);
+    world.read_rules_again(rules());
+    world.calm_down();
+    assert_eq!(kind(&world), Graphical);
+    // A login in between is a sign that it works.
+    for _ in 0..3 {
+        world.come_to_front(LOGIN_VT);
+        world.end(world.greeter.unwrap().id);
+        world.calm_down();
+        world.log_in("alice");
+        assert_eq!(kind(&world), Graphical);
+    }
+}
+
+#[test]
+fn a_login_screen_that_hangs_is_replaced() {
+    let mut world = World::new(rules(), false);
+    world.calm_down();
+    let first = world.greeter.unwrap().id;
+    world.freeze();
+    world.pass(ANSWER_LIMIT);
+    assert_eq!(world.workers[&first].0, Doing::Greeter, "it was not given the time to answer");
+    world.pass(PING_EVERY);
+    assert_eq!(world.workers[&first].0, Doing::Exiting);
+    world.calm_down();
+    assert_eq!(world.greeter.unwrap().kind, Text);
+    world.expect_a_way_on();
+}
+
+#[test]
+fn a_login_screen_that_shows_nothing_is_replaced() {
+    let mut world = World::new(rules(), false);
+    let first = world.greeter.unwrap().id;
+    // It may have to wait for the graphics card.
+    world.pass(CARD_WAIT + Duration::from_secs(1));
+    assert_eq!(world.workers[&first].0, Doing::Greeter);
+    world.pass(ANSWER_LIMIT);
+    assert_eq!(world.workers[&first].0, Doing::Exiting);
+    world.calm_down();
+    assert_eq!(world.greeter.unwrap().kind, Text);
+}
+
+#[test]
+fn in_the_background_nobody_asks_whether_the_login_screen_is_alive() {
+    let mut world = World::new(rules(), false);
+    world.log_in("alice");
+    world.freeze();
+    let first = world.greeter.unwrap().id;
+    world.pass(Duration::from_secs(3600));
+    assert_eq!(world.workers[&first].0, Doing::Greeter);
+    assert_eq!(world.seat.deadline(), None, "the daemon wakes up for nothing");
+    world.come_to_front(LOGIN_VT);
+    world.pass(ANSWER_LIMIT);
+    assert_eq!(world.workers[&first].0, Doing::Exiting);
+}
+
+#[test]
+fn a_login_screen_that_does_not_leave_is_killed() {
+    let mut world = World::new(rules(), false);
+    world.calm_down();
+    let first = world.greeter.unwrap().id;
+    world.begin("alice");
+    let asking = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    world.work(asking, true);
+    world.work(asking, true);
+    world.say_goodbye();
+    world.freeze();
+    world.calm_down();
+    assert_eq!(world.desktops().len(), 1);
+    let next = world.greeter.unwrap();
+    assert_ne!(next.id, first);
+    // It has done its work before, so the next one is of the same kind.
+    assert_eq!(next.kind, Graphical);
 }
 
 /// Something that may happen at any time.
@@ -633,13 +783,14 @@ enum Surprise {
     Begin(&'static str),
     Cancel,
     Goodbye,
+    Freeze,
     Reload(bool, bool),
 }
 
 fn surprise() -> impl Strategy<Value = Surprise> {
     use Surprise::*;
     prop_oneof![
-        4 => prop_oneof![Just(10), Just(60), Just(400), Just(1000), Just(3100)].prop_map(Wait),
+        4 => prop_oneof![Just(10), Just(60), Just(400), Just(1000), Just(3100), Just(11_000)].prop_map(Wait),
         6 => Just(Switch),
         1 => Just(Forget),
         2 => prop_oneof![Just(LOGIN_VT), Just(FOREIGN_VT), Just(3), Just(4), Just(TEXT_VT)].prop_map(Go),
@@ -648,6 +799,7 @@ fn surprise() -> impl Strategy<Value = Surprise> {
         5 => prop_oneof![Just("alice"), Just("bob"), Just(FOREIGN_USER)].prop_map(Begin),
         1 => Just(Cancel),
         4 => Just(Goodbye),
+        1 => Just(Freeze),
         1 => any::<(bool, bool)>().prop_map(|(reuse, again)| Reload(reuse, again)),
     ]
 }
@@ -677,6 +829,7 @@ impl World {
             Surprise::Begin(user) => self.begin(user),
             Surprise::Cancel => self.cancel(),
             Surprise::Goodbye => self.say_goodbye(),
+            Surprise::Freeze => self.freeze(),
             Surprise::Reload(reuse, again) => self.read_rules_again(Rules { reuse, ..autologin(again) }),
         }
     }
