@@ -5,15 +5,21 @@
 #![deny(unsafe_code)]
 
 mod abandon;
+mod autologin;
+mod broken_config;
 mod broken_service;
+mod choose_session;
 mod exit_at_once;
 mod inside;
 #[allow(unsafe_code)]
 mod keyboard;
+mod log_in_again;
 mod login;
 mod logout;
 mod lost_switch;
+mod root;
 mod seat;
+mod shells;
 mod wrong_password;
 
 use std::process::ExitCode;
@@ -40,10 +46,16 @@ fn run(name: &str) -> Result<()> {
     match name {
         "lost-switch" => lost_switch::run(),
         "login" => login::run(),
+        "shells" => shells::run(),
+        "choose-session" => choose_session::run(),
         "wrong-password" => wrong_password::run(),
         "abandon" => abandon::run(),
         "exit-at-once" => exit_at_once::run(),
         "logout" => logout::run(),
+        "log-in-again" => log_in_again::run(),
+        "autologin" => autologin::run(),
+        "broken-config" => broken_config::run(),
+        "root" => root::run(),
         "broken-service" => broken_service::run(),
         // What the desktop starts in those that have one.
         inside::NAME => inside::run(),

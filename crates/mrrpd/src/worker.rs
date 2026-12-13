@@ -7,14 +7,18 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
 use std::io;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use mrrp_core::message::{Answer, FromWorker, Job, Prompt, SessionId, ToWorker, VERSION};
+use mrrp_core::config::{Config, Environment};
+use mrrp_core::message::{Answer, FromWorker, Job, Login, Prompt, Running, ToWorker, VERSION};
+use mrrp_core::seat::SETTLING;
+use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session, SessionId};
 use mrrp_sys::pam::{self, Account, Question, Transaction};
 use mrrp_sys::poller::{Interest, Poller};
-use mrrp_sys::process::{self, Ending};
+use mrrp_sys::process::{self, Ending, Setup};
 use mrrp_sys::signals::{self, Signals};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::user::User;
@@ -22,10 +26,10 @@ use mrrp_sys::vt::{Display, Switching, Vt};
 
 use crate::During;
 use crate::channel::{Channel, Received};
-use crate::daemon::SETTLING;
 
 /// The PAM services, each a file in `/etc/pam.d`.
 const LOGIN_RULES: &str = "mrrp";
+const AUTOLOGIN_RULES: &str = "mrrp-autologin";
 const GREETER_RULES: &str = "mrrp-greeter";
 
 /// Who the login screen runs as.
@@ -35,24 +39,19 @@ const GREETER_USER: &str = "mrrp";
 const SESSION_LOG: &str = "mrrp-session";
 const GREETER_LOG: &str = "mrrp-greeter";
 
-/// What `/etc/profile` starts from, until the login shell reads it (M2).
-const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin";
+/// Builds the session's environment, next to this program.
+const LAUNCHER: &str = "mrrp-exec";
+
+/// Where a program is when its file has been replaced is where the new one is.
+fn launcher() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name(LAUNCHER))
+}
 
 /// How often a VT that logind resets at the same time is looked at.
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// The longest line of a session's log that is shown, in bytes.
 const LOG_LINE: usize = 300;
-
-/// An installed session. The only one until M2 reads the `.desktop` files.
-struct Desktop {
-    id: &'static str,
-    program: &'static str,
-    /// `DesktopNames`, with colons.
-    names: &'static str,
-}
-
-const DESKTOPS: &[Desktop] = &[Desktop { id: "mango", program: "/usr/bin/mango", names: "mango:wlroots" }];
 
 pub fn run() -> io::Result<()> {
     let daemon = Channel::from(process::inherited_socket()?);
@@ -62,17 +61,18 @@ pub fn run() -> io::Result<()> {
     let signals = Signals::block(&wanted).during("blocking signals")?;
     signals::reset_in_children().during("preparing for children")?;
 
-    let Some((ToWorker::Start { version, job }, Some(socket))) = daemon.receive()? else {
+    let Some((ToWorker::Start { version, job }, socket)) = daemon.receive()? else {
         return Err(io::Error::other("the first message is not an order to start"));
     };
     if version != VERSION {
         return Err(io::Error::other(format!("the daemon speaks version {version}, this is version {VERSION}")));
     }
     let mut worker = Worker::new(daemon, signals, release, acquire)?;
-    let socket = Socket::from(socket);
-    match job {
-        Job::Login { user, session } => worker.login(&user, &session, socket.into()),
-        Job::Greeter { vt } => worker.greeter(vt, socket),
+    match (job, socket.map(Socket::from)) {
+        (Job::Login(login), Some(socket)) => worker.login(&login, Some(socket.into())),
+        (Job::Autologin(login), None) => worker.login(&login, None),
+        (Job::Greeter { vt }, Some(socket)) => worker.greeter(vt, socket),
+        (job, _) => Err(io::Error::other(format!("the socket is missing, or one too many: {job:?}"))),
     }
 }
 
@@ -117,28 +117,34 @@ impl Worker {
         Ok(Self { daemon, daemon_gone: false, signals, release, acquire, poller })
     }
 
-    /// Runs a user's login, from the first question to the logout.
-    fn login(&mut self, user: &str, session: &SessionId, greeter: Channel<Prompt, Answer>) -> io::Result<()> {
-        let Some(desktop) = DESKTOPS.iter().find(|desktop| desktop.id == session.as_str()) else {
-            return self.fail(format!("there is no session called {session}"));
+    /// Runs a user's login, from the first question to the logout. Without a
+    /// greeter there is nobody to ask.
+    fn login(&mut self, login: &Login, greeter: Option<Channel<Prompt, Answer>>) -> io::Result<()> {
+        let rules = if greeter.is_some() { LOGIN_RULES } else { AUTOLOGIN_RULES };
+        // Before the password: it would be typed for nothing.
+        let session = match find_session(login.session.as_ref()) {
+            Ok(session) => session,
+            Err(e) => return self.fail(e),
         };
-        if !process::has_pam_rules(LOGIN_RULES) {
-            return self.fail(format!("/etc/pam.d/{LOGIN_RULES} is missing"));
+        if !process::has_pam_rules(rules) {
+            return self.fail(format!("/etc/pam.d/{rules} is missing"));
         }
-        let greeter = Rc::new(RefCell::new(greeter));
-        let mut pam = match Transaction::start(LOGIN_RULES, Some(user), ask_through(greeter.clone())) {
+        let greeter = greeter.map(|greeter| Rc::new(RefCell::new(greeter)));
+        let converse = greeter.as_ref().map_or_else(|| Box::new(|_: Question<'_>| None) as _, ask_through);
+        let mut pam = match Transaction::start(rules, Some(&login.user), converse) {
             Ok(pam) => pam,
             Err(e) => return self.fail(e.to_string()),
         };
-        let user = match authenticate(&mut pam) {
+        let user = match authenticate(&mut pam, login.allow_root, greeter.is_some()) {
             Ok(user) => user,
-            Err(refusal) => return self.refuse(&pam, &refusal, &greeter.borrow()),
+            Err(refusal) => return self.refuse(&pam, login, &refusal, greeter.as_deref()),
         };
         // The password is no longer needed, and neither is who typed it.
         pam.end_conversation();
         drop(greeter);
 
-        self.tell(&FromWorker::Accepted { user: user.name.clone() });
+        let running = running_session(&user);
+        self.tell(&FromWorker::Accepted { user: user.name.clone(), session: session.id.clone(), running });
         let vt = loop {
             match self.wait(None)? {
                 Wake::Daemon(ToWorker::OpenSession { vt }) => break vt,
@@ -150,7 +156,7 @@ impl Worker {
             Ok(vt) => vt,
             Err(e) => return self.fail(format!("preparing VT {vt}: {e}")),
         };
-        let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: Some(desktop.id) };
+        let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: Some(session.id.name()) };
         if let Err(e) = open_session(&mut pam, &user, &seat) {
             put_back(&vt);
             return self.fail(e);
@@ -162,17 +168,14 @@ impl Worker {
             return Ok(());
         }
 
-        let mut command = Command::new(desktop.program);
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        set_environment(&mut command, &mut pam, &user, Some(desktop));
         let started = (Instant::now(), SystemTime::now());
-        let how = match process::spawn_as(command, &user, &vt, SESSION_LOG, true) {
+        let how = match start_session(&session, login, &user, &mut pam, &vt) {
             Ok(mut child) => {
-                log!("{} runs as process {} on VT {}", desktop.program, child.id(), vt.number());
+                log!("{} runs as process {} on VT {}", session.id, child.id(), vt.number());
                 process::release_memory();
                 self.wait_for_end(&mut child, Some(&vt))?
             }
-            Err(e) => format!("{} did not start: {e}", desktop.program),
+            Err(e) => format!("{LAUNCHER} did not start: {e}"),
         };
         log!("the session has ended: {how}");
         // First of all, so that the daemon can bring the login screen back.
@@ -214,7 +217,8 @@ impl Worker {
         command.stdin(vt.try_clone()?).stdout(vt.try_clone()?);
         set_environment(&mut command, &mut pam, &user, None);
         process::pass_socket(&mut command, socket)?;
-        let how = match process::spawn_as(command, &user, &vt, GREETER_LOG, false) {
+        let setup = Setup { user: &user, allow_root: false, terminal: &vt, log_name: GREETER_LOG, output_too: false };
+        let how = match process::spawn_as(command, setup) {
             // Without this process's copy of the socket the daemon sees
             // when the greeter is gone. It went with the command.
             Ok(mut child) => self.wait_for_end(&mut child, None)?,
@@ -229,9 +233,23 @@ impl Worker {
 
     /// Reports a refused login: to the daemon first, which then already
     /// knows about the delay when the greeter asks for another attempt.
-    fn refuse(&self, pam: &Transaction, refusal: &Refusal, greeter: &Channel<Prompt, Answer>) -> io::Result<()> {
+    fn refuse(
+        &self,
+        pam: &Transaction,
+        login: &Login,
+        refusal: &Refusal,
+        greeter: Option<&RefCell<Channel<Prompt, Answer>>>,
+    ) -> io::Result<()> {
+        let Some(greeter) = greeter else {
+            let why = match refusal {
+                Refusal::Wrong => "PAM refuses it",
+                Refusal::Because(reason) => reason,
+            };
+            return self.fail(format!("{} was not logged in automatically: {why}", login.user));
+        };
         let retry_after_ms = u32::try_from(pam.fail_delay().as_millis()).unwrap_or(u32::MAX);
         self.tell(&FromWorker::Denied { retry_after_ms });
+        let greeter = greeter.borrow();
         if let Refusal::Because(reason) = refusal {
             let _ = greeter.send(&Prompt::Error(reason.clone()));
         }
@@ -396,20 +414,83 @@ impl From<pam::Error> for Refusal {
     }
 }
 
+/// Looks up what to start: never what the greeter says, only what the file
+/// of that name says.
+fn find_session(id: Option<&SessionId>) -> Result<Session, String> {
+    if let Some(id) = id {
+        if id.kind() == Kind::X11 {
+            return Err(format!("{id} is an X11 session, and Mrrp cannot start these yet"));
+        }
+        return session::find(id).map_err(|e| format!("the session {id} cannot be started: {e}"));
+    }
+    // Nobody has chosen one, so the first that the login screen would offer.
+    let (config, _) = Config::load();
+    let (sessions, _) = session::installed(&Locale::system());
+    let session = sessions.into_iter().find(|session| config.sessions.includes(session));
+    session.ok_or_else(|| "no session is installed".to_owned())
+}
+
 /// Asks for the password and checks the account. Returns who logged in,
 /// which may be someone else than was typed.
-fn authenticate(pam: &mut Transaction) -> Result<User, Refusal> {
+fn authenticate(pam: &mut Transaction, allow_root: bool, can_ask: bool) -> Result<User, Refusal> {
     pam.authenticate()?;
     if pam.check_account()? == Account::PasswordExpired {
+        if !can_ask {
+            return Err(Refusal::Because("the password has expired".to_owned()));
+        }
         pam.change_expired_password()?;
     }
     let name = pam.user()?;
     let user = User::by_name(&name).map_err(|e| Refusal::Because(format!("looking up {name}: {e}")))?;
     let user = user.ok_or(Refusal::Wrong)?;
-    if user.uid == 0 {
+    if user.uid == 0 && !allow_root {
         return Err(Refusal::Because("root cannot log in here".to_owned()));
     }
     Ok(user)
+}
+
+/// The graphical session that the user already has on this seat, whoever
+/// has started it. Without logind's answer there is none.
+fn running_session(user: &User) -> Option<Running> {
+    let loginctl = |args: &[&str]| {
+        let output = Command::new("/usr/bin/loginctl").args(args).stderr(Stdio::null()).output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(e) => {
+                log!("running loginctl: {e}");
+                String::new()
+            }
+        }
+    };
+    // Fails if the user has none at all, which is the usual case.
+    let sessions = loginctl(&["show-user", &user.uid.to_string(), "--property=Sessions", "--value"]);
+    let sessions: Vec<&str> = sessions.split_whitespace().collect();
+    if sessions.is_empty() {
+        return None;
+    }
+    // Unlike systemctl, it takes only one property at a time.
+    let mut args = vec!["show-session"];
+    args.extend(["Id", "Class", "Type", "Seat", "State", "VTNr"].iter().flat_map(|name| ["--property", name]));
+    args.extend(sessions);
+    find_running(&loginctl(&args))
+}
+
+/// Finds it in what `loginctl show-session` prints: a paragraph for each.
+fn find_running(text: &str) -> Option<Running> {
+    text.split("\n\n").find_map(|paragraph| {
+        let get = |name: &str| paragraph.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix('='));
+        // One that is closing has lost its desktop, and only waits for a
+        // process that stays behind.
+        let alive = matches!(get("State"), Some("active" | "online"));
+        let graphical = matches!(get("Type"), Some("wayland" | "x11"));
+        // Not the login screen, and nothing that runs in the background.
+        let a_persons = get("Class").is_some_and(|class| class.starts_with("user"));
+        if !(alive && graphical && a_persons && get("Seat") == Some("seat0")) {
+            return None;
+        }
+        let vt = get("VTNr")?.parse().ok().filter(|&vt| vt != 0)?;
+        Some(Running { id: get("Id")?.to_owned(), vt })
+    })
 }
 
 /// Passes PAM's questions on to the greeter.
@@ -417,7 +498,8 @@ fn authenticate(pam: &mut Transaction) -> Result<User, Refusal> {
 /// When the greeter is gone, or the daemon kills this process, the attempt
 /// must end without PAM noticing: an error from here would count as a wrong
 /// password, and three of those lock the account.
-fn ask_through(greeter: Greeter) -> pam::Converse {
+fn ask_through(greeter: &Greeter) -> pam::Converse {
+    let greeter = greeter.clone();
     Box::new(move |question| {
         let (prompt, wants_answer) = match question {
             Question::Secret(text) => (Prompt::Secret(text.to_owned()), true),
@@ -473,19 +555,38 @@ fn open_session(pam: &mut Transaction, user: &User, seat: &Seat<'_>) -> Result<(
     Ok(())
 }
 
+/// Starts the session by way of `mrrp-exec`, which runs as the user and
+/// reads what only they may read.
+fn start_session(session: &Session, login: &Login, user: &User, pam: &mut Transaction, vt: &Vt) -> io::Result<Child> {
+    let mut command = Command::new(launcher()?);
+    match login.environment {
+        Environment::LoginShell => {}
+        Environment::Profile => drop(command.arg("profile")),
+        Environment::Clean => drop(command.arg("session")),
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    set_environment(&mut command, pam, user, Some(session));
+    command.env(session::VARIABLE, session.id.as_str());
+    let allow_root = login.allow_root;
+    process::spawn_as(command, Setup { user, allow_root, terminal: vt, log_name: SESSION_LOG, output_too: true })
+}
+
 /// The environment of a session is built from nothing: the daemon's own
 /// does not belong in it.
-fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, desktop: Option<&Desktop>) {
+fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, session: Option<&Session>) {
     let mut variables: BTreeMap<OsString, OsString> = BTreeMap::new();
     let mut set = |name: &str, value: &OsStr| variables.insert(name.into(), value.into());
     set("HOME", user.home.as_os_str());
     set("USER", user.name.as_ref());
     set("LOGNAME", user.name.as_ref());
     set("SHELL", user.shell.as_os_str());
-    set("PATH", PATH.as_ref());
-    if let Some(desktop) = desktop {
-        set("XDG_CURRENT_DESKTOP", desktop.names.as_ref());
-        set("DESKTOP_SESSION", desktop.id.as_ref());
+    set("PATH", DEFAULT_PATH.as_ref());
+    if let Some(session) = session {
+        set("DESKTOP_SESSION", session.id.name().as_ref());
+        // Semicolons in the file, colons here.
+        if !session.desktop_names.is_empty() {
+            set("XDG_CURRENT_DESKTOP", session.desktop_names.join(":").as_ref());
+        }
     }
     // Last, so that `pam_env` has the final say.
     variables.extend(pam.variables());
@@ -550,6 +651,34 @@ mod tests {
     use mrrp_core::message;
 
     use super::*;
+
+    /// What `loginctl show-session 1 2 4` prints.
+    const SESSIONS: &str = "\
+Id=1\nSeat=\nVTNr=0\nType=unspecified\nClass=manager\nState=active\n
+Id=2\nSeat=seat0\nVTNr=3\nType=tty\nClass=user\nState=online\n
+Id=4\nSeat=seat0\nVTNr=2\nType=wayland\nClass=user\nState=online\n";
+
+    #[test]
+    fn a_desktop_that_runs_is_found() {
+        assert_eq!(find_running(SESSIONS), Some(Running { id: "4".into(), vt: 2 }));
+        assert_eq!(find_running(&SESSIONS.replace("wayland", "x11")), Some(Running { id: "4".into(), vt: 2 }));
+    }
+
+    #[test]
+    fn nothing_else_is_taken_for_one() {
+        for (from, to) in [
+            ("Type=wayland", "Type=tty"),
+            ("VTNr=2\nType=wayland\nClass=user\nState=online", "VTNr=2\nType=wayland\nClass=user\nState=closing"),
+            ("VTNr=2\nType=wayland\nClass=user", "VTNr=2\nType=wayland\nClass=greeter"),
+            ("Seat=seat0\nVTNr=2", "Seat=seat1\nVTNr=2"),
+            ("Seat=seat0\nVTNr=2", "Seat=seat0\nVTNr=0"),
+        ] {
+            let text = SESSIONS.replace(from, to);
+            assert_ne!(text, SESSIONS, "{from}");
+            assert_eq!(find_running(&text), None, "{to}");
+        }
+        assert_eq!(find_running(""), None);
+    }
 
     #[test]
     fn the_longest_log_fits_in_a_message() {

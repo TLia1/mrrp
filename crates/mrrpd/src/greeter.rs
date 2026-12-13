@@ -5,19 +5,21 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 
-use mrrp_core::message::{Answer, FromGreeter, Prompt, SessionId, ToGreeter, VERSION, Zeroizing};
+use mrrp_core::config::{Config, Problem, Severity};
+use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter, VERSION, Zeroizing};
+use mrrp_core::offer::{Offer, Person};
+use mrrp_core::session::{self, Locale, Session};
+use mrrp_core::state::State;
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::socket::Socket;
+use mrrp_sys::user::User;
 use mrrp_sys::{process, terminal};
 
 use crate::During;
 use crate::channel::{Channel, Received};
 use crate::keys::{Decoder, Key};
-
-/// The session that is started. M2 reads which ones there are.
-const SESSION: &str = "mango";
 
 /// PAM takes answers of up to 511 bytes.
 const LONGEST_ANSWER: usize = 511;
@@ -28,18 +30,42 @@ const DAEMON: u64 = 1;
 const WORKER: u64 = 2;
 
 pub fn run() -> io::Result<()> {
-    let daemon = Channel::from(process::inherited_socket()?);
+    let daemon: Channel<FromGreeter, ToGreeter> = process::inherited_socket()?.into();
     process::forbid_core_dumps().during("forbidding core dumps")?;
+    let remembered = match daemon.receive()? {
+        Some((ToGreeter::Hello { version: VERSION, remembered }, _)) => remembered,
+        Some((ToGreeter::Hello { version, .. }, _)) => {
+            return Err(io::Error::other(format!("the daemon speaks version {version}, this is {VERSION}")));
+        }
+        Some(_) => return Err(io::Error::other("the first message is no greeting")),
+        None => return Ok(()),
+    };
+    let (config, problems) = Config::load();
     let keyboard = File::from(io::stdin().as_fd().try_clone_to_owned()?);
     terminal::read_keys(&keyboard).during("setting up the terminal")?;
     let poller = Poller::new()?;
     poller.add(&keyboard, Interest::Read, KEYBOARD)?;
     poller.add(&daemon, Interest::Read, DAEMON)?;
 
-    let session = SessionId::try_from(SESSION.to_owned()).map_err(io::Error::other)?;
-    let screen = Screen::new(io::stdout());
-    let mut greeter = Greeter { daemon, worker: None, attempt: 0, poller, session, screen, dialogue: Dialogue::new() };
-    greeter.welcome()?;
+    let mut greeter = Greeter {
+        daemon,
+        worker: None,
+        attempt: 0,
+        poller,
+        offer: offer(&config, remembered),
+        chosen: None,
+        clean: false,
+        screen: Screen::new(io::stdout()),
+        dialogue: Dialogue::new(),
+    };
+    greeter.welcome(&problems)?;
+    // What it says first, such as why the last session ended.
+    if !greeter.daemon_messages()? {
+        return Ok(());
+    }
+    if greeter.dialogue.stage == Stage::Name && !greeter.screen.in_prompt {
+        greeter.ask_name()?;
+    }
     greeter.daemon.send(&FromGreeter::FirstFrame)?;
     let mut decoder = Decoder::default();
     loop {
@@ -61,7 +87,7 @@ pub fn run() -> io::Result<()> {
                     result?;
                 }
                 DAEMON => {
-                    if !greeter.daemon_message()? {
+                    if !greeter.daemon_messages()? {
                         return Ok(());
                     }
                 }
@@ -69,6 +95,33 @@ pub fn run() -> io::Result<()> {
             }
         }
     }
+}
+
+/// Looks up who and what there is.
+fn offer(config: &Config, remembered: State) -> Offer {
+    let people = User::all().unwrap_or_else(|e| {
+        log!("listing the users: {e}");
+        Vec::new()
+    });
+    let people = people
+        .into_iter()
+        .filter(|user| config.users.includes(&user.name, user.uid, &user.shell))
+        .map(|user| Person { name: user.name, full_name: user.full_name })
+        .collect();
+    let (installed, broken) = session::installed(&Locale::system());
+    for (file, why) in broken {
+        log!("{}: {why}", file.display());
+    }
+    Offer::new(config, remembered, people, installed)
+}
+
+/// The worst of what is wrong with the configuration, in one line.
+fn summary(problems: &[Problem]) -> Option<String> {
+    let worst = problems.iter().find(|problem| problem.severity == Severity::Error).or(problems.first())?;
+    Some(match problems.len() - 1 {
+        0 => worst.to_string(),
+        more => format!("{worst} (and {more} more, see \"mrrp check\")"),
+    })
 }
 
 /// What is going on between the person and the worker.
@@ -92,7 +145,11 @@ struct Greeter {
     /// cancelled while its answer was on the way.
     attempt: u32,
     poller: Poller,
-    session: SessionId,
+    offer: Offer,
+    /// Which of the sessions was chosen, if any was.
+    chosen: Option<usize>,
+    /// The next session does without what the user's shell sets.
+    clean: bool,
     screen: Screen<io::Stdout>,
     dialogue: Dialogue,
 }
@@ -124,6 +181,10 @@ enum Step {
     Submit,
     /// Back to the name.
     Cancel,
+    /// Choose the next session.
+    Session,
+    /// With or without the shell's settings.
+    Clean,
 }
 
 impl Dialogue {
@@ -149,6 +210,10 @@ impl Dialogue {
             (_, Key::Backspace) if self.line.pop() && visible => Step::Erase(1),
             (_, Key::Backspace) => Step::None,
             (_, Key::Clear) => self.erase(visible),
+            (Stage::Name, Key::Tab) => Step::Session,
+            (Stage::Name, Key::Clean) => Step::Clean,
+            // The worker has been told already.
+            (_, Key::Tab | Key::Clean) => Step::None,
         }
     }
 
@@ -183,17 +248,67 @@ impl Dialogue {
 }
 
 impl Greeter {
-    fn welcome(&mut self) -> io::Result<()> {
+    fn welcome(&mut self, problems: &[Problem]) -> io::Result<()> {
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         self.screen.line(&format!("Mrrp on {}", host.trim()))?;
+        if let Some(summary) = summary(problems) {
+            self.screen.line(&summary)?;
+        }
+        let names: Vec<String> = self.offer.people.iter().map(described).collect();
+        if !names.is_empty() {
+            self.screen.line(&format!("Users: {}", names.join(", ")))?;
+        }
+        match &self.offer.sessions[..] {
+            [] => self.screen.line(NO_SESSION)?,
+            [_] => {}
+            _ => self.screen.line("Tab chooses another session.")?,
+        }
         self.screen.line("Esc goes back to the name.")?;
-        self.screen.line("")?;
-        self.ask_name()
+        self.screen.line("")
     }
 
     fn ask_name(&mut self) -> io::Result<()> {
         self.dialogue.name();
-        self.screen.prompt("Name: ")
+        self.prompt_for_name()
+    }
+
+    /// Asks for the name, with what has been typed of it so far.
+    fn prompt_for_name(&mut self) -> io::Result<()> {
+        match &self.offer.preselected {
+            Some(user) => self.screen.prompt(&format!("Name [{user}]:"))?,
+            None => self.screen.prompt("Name:")?,
+        }
+        self.dialogue.line.text.chars().try_for_each(|c| self.screen.echo(c))
+    }
+
+    /// Who logs in if Enter is pressed now.
+    fn user(&self) -> Option<&str> {
+        match self.dialogue.line.text.trim() {
+            "" => self.offer.preselected.as_deref(),
+            typed => Some(typed),
+        }
+    }
+
+    /// What starts if that user logs in.
+    fn session_of(&self, user: &str) -> Option<(usize, &Session)> {
+        let at = self.chosen.or_else(|| self.offer.session_of(user))?;
+        Some((at, self.offer.sessions.get(at)?))
+    }
+
+    fn choose_next_session(&mut self) -> io::Result<()> {
+        let Some((at, _)) = self.session_of(self.user().unwrap_or_default()) else { return Ok(()) };
+        let at = (at + 1) % self.offer.sessions.len();
+        self.chosen = Some(at);
+        let line = format!("Session: {}", self.offer.sessions[at].label);
+        self.screen.line(&line)?;
+        self.prompt_for_name()
+    }
+
+    fn toggle_clean(&mut self) -> io::Result<()> {
+        self.clean = !self.clean;
+        let how = if self.clean { "without" } else { "with" };
+        self.screen.line(&format!("The session starts {how} your shell's settings."))?;
+        self.prompt_for_name()
     }
 
     fn key(&mut self, key: Key) -> io::Result<()> {
@@ -206,16 +321,24 @@ impl Greeter {
                 self.daemon.send(&FromGreeter::Cancel)?;
                 self.hang_up()?;
                 self.screen.end_prompt()?;
+                // It may be someone else's turn.
+                self.chosen = None;
+                self.clean = false;
                 self.ask_name()
             }
+            Step::Session => self.choose_next_session(),
+            Step::Clean => self.toggle_clean(),
         }
     }
 
     fn submit(&mut self) -> io::Result<()> {
         if self.dialogue.stage == Stage::Name {
-            let user = self.dialogue.line.text.trim().to_owned();
-            if user.is_empty() {
-                return Ok(());
+            let Some(user) = self.user().map(str::to_owned) else { return Ok(()) };
+            if self.offer.sessions.len() > 1
+                && let Some((_, session)) = self.session_of(&user)
+            {
+                let line = format!("Session: {}", session.label);
+                self.screen.line(&line)?;
             }
             self.screen.end_prompt()?;
             self.dialogue.user = user;
@@ -234,25 +357,32 @@ impl Greeter {
     /// Asks the daemon for an attempt. It may take its time.
     fn begin(&mut self) -> io::Result<()> {
         self.hang_up()?;
+        let user = self.dialogue.user.clone();
+        let Some((_, session)) = self.session_of(&user) else {
+            self.screen.line(NO_SESSION)?;
+            return self.ask_name();
+        };
+        let session = session.id.clone();
         self.dialogue.wait();
         self.dialogue.explained = false;
         self.attempt = self.attempt.wrapping_add(1);
-        let (user, session) = (self.dialogue.user.clone(), self.session.clone());
-        self.daemon.send(&FromGreeter::Begin { attempt: self.attempt, user, session })
+        self.daemon.send(&FromGreeter::Begin { attempt: self.attempt, user, session, clean: self.clean })
     }
 
-    /// False when the greeter's work is done.
-    fn daemon_message(&mut self) -> io::Result<bool> {
-        let (message, descriptor) = match self.daemon.try_receive()? {
-            Received::Message(message, descriptor) => (message, descriptor),
-            Received::Nothing => return Ok(true),
-            Received::Closed => return Ok(false),
-        };
-        match message {
-            ToGreeter::Hello { version } if version != VERSION => {
-                return Err(io::Error::other(format!("the daemon speaks version {version}, this is {VERSION}")));
+    /// Hears all that the daemon has said. False when the greeter's work is done.
+    fn daemon_messages(&mut self) -> io::Result<bool> {
+        loop {
+            match self.daemon.try_receive()? {
+                Received::Message(ToGreeter::Exit, _) | Received::Closed => return Ok(false),
+                Received::Message(message, descriptor) => self.daemon_message(message, descriptor)?,
+                Received::Nothing => return Ok(true),
             }
-            ToGreeter::Hello { .. } => {}
+        }
+    }
+
+    fn daemon_message(&mut self, message: ToGreeter, descriptor: Option<OwnedFd>) -> io::Result<()> {
+        match message {
+            ToGreeter::Hello { .. } | ToGreeter::Exit => {}
             ToGreeter::Conversation { attempt } => {
                 if let Some(descriptor) = descriptor
                     && attempt == self.attempt
@@ -268,22 +398,40 @@ impl Greeter {
                 self.hang_up()?;
                 self.dialogue.wait();
                 self.dialogue.stage = Stage::Leaving;
-                self.screen.line(&format!("Starting {session}..."))?;
+                let known = self.offer.sessions.iter().find(|known| known.id.as_str() == session);
+                let label = known.map_or(&session, |known| &known.label);
+                let line = format!("Starting {label}...");
+                self.screen.line(&line)?;
                 self.daemon.send(&FromGreeter::FarewellShown)?;
+            }
+            ToGreeter::Autologin { user } => {
+                self.hang_up()?;
+                self.dialogue.wait();
+                self.screen.line(&format!("Logging {user} in, Esc stops it..."))?;
+                self.dialogue.user = user;
             }
             ToGreeter::Failed { reason, log } => {
                 self.hang_up()?;
+                let session_failed = self.dialogue.stage == Stage::Leaving;
                 self.screen.end_prompt()?;
                 self.screen.line(&reason)?;
                 for line in &log {
                     self.screen.line(&format!("  {line}"))?;
                 }
+                if session_failed {
+                    // What a shell reads may be what has broken it.
+                    self.screen.line("Ctrl+E tries it without your shell's settings.")?;
+                    // Probably the same person, and the same session.
+                    if self.offer.preselected.is_some() {
+                        self.offer.preselected = Some(self.dialogue.user.clone());
+                    }
+                }
+                self.clean = false;
                 self.screen.line("")?;
                 self.ask_name()?;
             }
-            ToGreeter::Exit => return Ok(false),
         }
-        Ok(true)
+        Ok(())
     }
 
     fn worker_message(&mut self) -> io::Result<()> {
@@ -321,6 +469,17 @@ impl Greeter {
             Some(worker) => self.poller.remove(&worker),
             None => Ok(()),
         }
+    }
+}
+
+/// What to say if nobody can log in here.
+const NO_SESSION: &str = "No session is installed. Ctrl+Alt+F3 may have a text login.";
+
+/// `alice (Alice Example)`.
+fn described(person: &Person) -> String {
+    match &person.full_name {
+        Some(full_name) if *full_name != person.name => format!("{} ({full_name})", person.name),
+        _ => person.name.clone(),
     }
 }
 
@@ -406,6 +565,8 @@ fn printable(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn type_text(dialogue: &mut Dialogue, text: &str) -> Vec<Step> {
@@ -466,6 +627,36 @@ mod tests {
         // How long a password is stays unseen.
         assert_eq!(dialogue.key(Key::Clear), Step::None);
         assert_eq!(*dialogue.line.text, "");
+    }
+
+    #[test]
+    fn the_session_is_chosen_with_the_name() {
+        let mut dialogue = Dialogue::new();
+        type_text(&mut dialogue, "al");
+        assert_eq!(dialogue.key(Key::Tab), Step::Session);
+        assert_eq!(dialogue.key(Key::Clean), Step::Clean);
+        dialogue.wait();
+        assert_eq!(dialogue.key(Key::Tab), Step::None);
+        dialogue.asked(true);
+        assert_eq!(dialogue.key(Key::Clean), Step::None);
+    }
+
+    #[test]
+    fn the_worst_problem_is_shown() {
+        let mut config = Config::default();
+        assert_eq!(summary(&[]), None);
+        let problems = config.apply(Path::new("/etc/mrrp/mrrp.toml"), "[users]\nhidden = []\nmin_uid = \"x\"\n");
+        let line = summary(&problems).unwrap();
+        assert!(line.starts_with("mrrp.toml:3:11 ") && line.contains("and 1 more"), "{line}");
+        assert!(!summary(&problems[..1]).unwrap().contains("more"));
+    }
+
+    #[test]
+    fn people_are_described_once() {
+        let person = |full_name: Option<&str>| Person { name: "al".into(), full_name: full_name.map(str::to_owned) };
+        assert_eq!(described(&person(Some("Alice Example"))), "al (Alice Example)");
+        assert_eq!(described(&person(Some("al"))), "al");
+        assert_eq!(described(&person(None)), "al");
     }
 
     #[test]

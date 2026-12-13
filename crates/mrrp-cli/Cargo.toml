@@ -11,5 +11,9 @@ publish.workspace = true
 name = "mrrp"
 path = "src/main.rs"
 
+[dependencies]
+clap.workspace = true
+mrrp-core.workspace = true
+
 [lints]
 workspace = true

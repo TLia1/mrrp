@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 
 use crate::keyboard::ESC;
-use crate::seat::{Seat, USER, configure_desktop, failed_attempts, last_line, wait_for, workers};
+use crate::seat::{Seat, USER, asks_for_name, configure_desktop, failed_attempts, last_line, wait_for, workers};
 
 pub fn run() -> Result<()> {
     configure_desktop()?;
@@ -18,7 +18,7 @@ pub fn run() -> Result<()> {
         ensure!(workers()?.len() == 2, "no worker asks for the password");
         seat.keyboard.type_text("half")?;
         seat.keyboard.press(&[ESC])?;
-        wait_for("the name is asked for", || Ok(last_line()? == "Name:"))?;
+        wait_for("the name is asked for", asks_for_name)?;
         wait_for("the worker is gone", || Ok(workers()? == before))?;
     }
     ensure!(failed_attempts()? == 0, "pam_faillock has {} records", failed_attempts()?);

@@ -66,21 +66,27 @@ pub fn inherited_socket() -> io::Result<Socket> {
     Ok(unsafe { OwnedFd::from_raw_fd(SOCKET_FD) }.into())
 }
 
-/// Starts a program as `user`, as the leader of a session of its own with
-/// `terminal` as its terminal. Its errors, and with `output_too` its output,
-/// go to the journal under the name `log_name`.
+/// What a program that Mrrp starts for a user gets.
+#[derive(Debug, Clone, Copy)]
+pub struct Setup<'a> {
+    pub user: &'a User,
+    /// Whether the user may be root. Otherwise that is an error.
+    pub allow_root: bool,
+    pub terminal: &'a Vt,
+    /// The name in the journal that its errors go to.
+    pub log_name: &'static str,
+    /// Its output goes there too.
+    pub output_too: bool,
+}
+
+/// Starts a program as a user, as the leader of a session of its own.
 ///
 /// The caller sets up the groups first ([`take_groups`]): the program
 /// inherits them.
-pub fn spawn_as(
-    mut command: Command,
-    user: &User,
-    terminal: &Vt,
-    log_name: &'static str,
-    output_too: bool,
-) -> io::Result<Child> {
+pub fn spawn_as(mut command: Command, setup: Setup<'_>) -> io::Result<Child> {
+    let Setup { user, allow_root, terminal, log_name, output_too } = setup;
     let (uid, gid, home) = (user.uid, user.gid, user.home.clone());
-    if uid == 0 || gid == 0 {
+    if (uid == 0 || gid == 0) && !allow_root {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "refusing to start a session as root"));
     }
     let terminal = terminal.try_clone()?;
@@ -89,7 +95,7 @@ pub fn spawn_as(
         // SAFETY: TIOCSCTTY takes a number. 1 takes the terminal away from
         // a session that still has it.
         check(unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSCTTY, 1) })?;
-        give_up_root(uid, gid)?;
+        become_user(uid, gid)?;
         // From here on as the user, whose home may be out of root's reach.
         if std::env::set_current_dir(&home).is_err() {
             std::env::set_current_dir("/")?;
@@ -110,6 +116,13 @@ pub fn spawn_as(
     command.spawn()
 }
 
+/// Starts the program with the signals it expects, whichever ones this
+/// process has blocked.
+pub fn reset_signals(command: &mut Command) {
+    // SAFETY: the function only makes calls that are allowed after a fork.
+    unsafe { command.pre_exec(signals::reset) };
+}
+
 /// Gives this process the groups that the user database lists for `user`.
 /// PAM modules may add more afterwards.
 pub fn take_groups(user: &User) -> io::Result<()> {
@@ -119,17 +132,21 @@ pub fn take_groups(user: &User) -> io::Result<()> {
 }
 
 /// Becomes the user for good. The groups are the caller's, already set.
-fn give_up_root(uid: u32, gid: u32) -> io::Result<()> {
+fn become_user(uid: u32, gid: u32) -> io::Result<()> {
     // The group first: afterwards there is no right left to change it.
     // SAFETY: takes numbers only.
     check(unsafe { libc::setresgid(gid, gid, gid) })?;
     // SAFETY: as above.
     check(unsafe { libc::setresuid(uid, uid, uid) })?;
+    if uid == 0 {
+        return Ok(());
+    }
     // SAFETY: as above.
     let root_again = unsafe { libc::setuid(0) };
     // SAFETY: as above.
     let root_group_again = unsafe { libc::setgid(0) };
-    if root_again == 0 || root_group_again == 0 {
+    // Whoever has root's group as their own may keep it.
+    if root_again == 0 || (root_group_again == 0 && gid != 0) {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
     Ok(())

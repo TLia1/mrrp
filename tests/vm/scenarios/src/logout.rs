@@ -10,7 +10,7 @@ use mrrp_sys::vt::{Display, Vt, switch_to};
 use crate::inside;
 use crate::keyboard::{M, SUPER};
 use crate::seat::{
-    LOGIN_VT, PATIENCE, Seat, Session, configure_desktop, greeters, last_line, no_user_session, run as command,
+    LOGIN_VT, PATIENCE, Seat, Session, asks_for_name, configure_desktop, greeters, no_user_session, run as command,
     wait_for, workers,
 };
 
@@ -24,7 +24,7 @@ pub fn run() -> Result<()> {
     let pressed = seat.keyboard.press(&[SUPER, M])?;
     seat.wait_for_front(LOGIN_VT)?;
     println!("ok: the login screen came to the front {} ms after Super+M", pressed.elapsed().as_millis());
-    ensure!(last_line()? == "Name:", "it does not ask for a name");
+    ensure!(asks_for_name()?, "it does not ask for a name");
     ensure!(greeters()? == second_greeter, "it is not the one that was waiting");
     all_is_closed(&session)?;
     println!("ok: the session is closed, and its VT is as it was");
@@ -43,12 +43,12 @@ pub fn run() -> Result<()> {
 
 /// Logs in and waits until the login screen has been replaced: from then on
 /// the session counts as working.
-fn log_in_and_settle(seat: &Seat, greeter: &[u32]) -> Result<Session> {
+pub fn log_in_and_settle(seat: &Seat, greeter: &[u32]) -> Result<Session> {
     let _ = fs::remove_file(inside::REPORT);
     let session = seat.log_in()?;
     wait_for("the login screen is replaced", || {
         let now = greeters()?;
-        Ok(now.len() == 1 && now != greeter && last_line()? == "Name:")
+        Ok(now.len() == 1 && now != greeter && asks_for_name()?)
     })?;
     Ok(session)
 }

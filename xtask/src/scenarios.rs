@@ -12,8 +12,21 @@ use crate::target_dir;
 use crate::vm::{Screen, Vm, tail};
 
 /// What `tests/vm/scenarios` knows how to run.
-pub const ALL: &[&str] =
-    &["lost-switch", "login", "wrong-password", "abandon", "exit-at-once", "logout", "broken-service"];
+pub const ALL: &[&str] = &[
+    "lost-switch",
+    "login",
+    "shells",
+    "choose-session",
+    "wrong-password",
+    "abandon",
+    "exit-at-once",
+    "logout",
+    "log-in-again",
+    "autologin",
+    "broken-config",
+    "root",
+    "broken-service",
+];
 
 /// For a whole run, with the boot. The scenario's service has its own, shorter limit.
 const LIMIT: Duration = Duration::from_secs(90);

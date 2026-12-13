@@ -1,12 +1,82 @@
-//! The `mrrp` command.
-//!
-//! Does nothing until M2 (docs/DESIGN.md, Implementation steps).
+//! The `mrrp` command. More of it comes with the milestones that need it
+//! (docs/DESIGN.md, "Tooling").
 
 #![forbid(unsafe_code)]
 
+mod sddm;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::Parser;
+use mrrp_core::config::{Config, Problem, Severity};
+
+#[derive(Debug, Parser)]
+#[command(name = "mrrp", version, about = "Manages the Mrrp display manager")]
+enum Cli {
+    /// Look for mistakes in the configuration.
+    ///
+    /// Reads it as the login screen does. Fails if a setting has no effect
+    /// because of a mistake, not if there are only warnings.
+    Check {
+        /// Check only this file, for example before it goes to /etc/mrrp
+        /// [default: /etc/mrrp/mrrp.toml and /etc/mrrp/conf.d/*.toml].
+        file: Option<PathBuf>,
+    },
+    /// Print the mrrp.toml that does the same as this computer's SDDM configuration.
+    ImportSddm,
+}
+
 fn main() -> ExitCode {
-    eprintln!("mrrp: not written yet, it comes with M2 (docs/DESIGN.md)");
-    ExitCode::FAILURE
+    let (text, code) = match Cli::parse() {
+        Cli::Check { file } => {
+            let (_, problems) = file.map_or_else(Config::load, |file| Config::load_file(&file));
+            report(&problems)
+        }
+        Cli::ImportSddm => (sddm::import(), ExitCode::SUCCESS),
+    };
+    // Whoever has closed the pipe has seen enough.
+    let _ = io::stdout().write_all(text.as_bytes());
+    code
+}
+
+fn report(problems: &[Problem]) -> (String, ExitCode) {
+    let mut text: String = problems.iter().map(|problem| problem.in_full() + "\n").collect();
+    let errors = problems.iter().filter(|problem| problem.severity == Severity::Error).count();
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    text += &match (errors, problems.len() - errors) {
+        (0, 0) => "No problems.\n".to_owned(),
+        (0, warnings) => format!("{}.\n", count(warnings, "warning")),
+        (errors, 0) => format!("{}.\n", count(errors, "error")),
+        (errors, warnings) => format!("{}, {}.\n", count(errors, "error"), count(warnings, "warning")),
+    };
+    (text, if errors == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn only_errors_make_it_fail() {
+        let check = |text: &str| report(&Config::default().apply(Path::new("/etc/mrrp/mrrp.toml"), text));
+        assert_eq!(check("version = 1\n"), ("No problems.\n".to_owned(), ExitCode::SUCCESS));
+        let (text, code) = check("[users]\nhidden = []\n");
+        assert!(text.starts_with("/etc/mrrp/mrrp.toml:2:1: warning: ") && text.ends_with("\n1 warning.\n"), "{text}");
+        assert_eq!(code, ExitCode::SUCCESS);
+        let (text, code) = check("[users]\nhidden = []\nmin_uid = \"x\"\nmax_uid = []\n");
+        assert!(text.contains("/etc/mrrp/mrrp.toml:3:11: error: "), "{text}");
+        assert!(text.ends_with("\n2 errors, 1 warning.\n"), "{text}");
+        assert_eq!(code, ExitCode::FAILURE);
+    }
 }

@@ -176,6 +176,7 @@ const PACKAGING: &[(&str, &str)] = &[
     ("mrrp.service", "systemd/system/mrrp.service"),
     ("pam.d/mrrp", "pam.d/mrrp"),
     ("pam.d/mrrp-greeter", "pam.d/mrrp-greeter"),
+    ("pam.d/mrrp-autologin", "pam.d/mrrp-autologin"),
     ("sysusers.d/mrrp.conf", "sysusers.d/mrrp.conf"),
     ("tmpfiles.d/mrrp.conf", "tmpfiles.d/mrrp.conf"),
 ];
@@ -201,8 +202,11 @@ fn lay_out_share(share: &Path) -> Result<()> {
     let bin = share.join("bin");
     fs::create_dir(&bin)?;
     // As it is installed: optimised, and with panic = "abort".
-    cargo(&["build", "--quiet", "--release", "--package", "mrrpd"])?;
-    fs::copy(target_dir().join("release/mrrpd"), bin.join("mrrpd")).context("copying mrrpd")?;
+    cargo(&["build", "--quiet", "--release", "--package", "mrrpd", "--package", "mrrp-cli"])?;
+    for program in ["mrrpd", "mrrp-exec", "mrrp"] {
+        fs::copy(target_dir().join("release").join(program), bin.join(program))
+            .with_context(|| format!("copying {program}"))?;
+    }
     cargo(&["build", "--quiet", "--package", "mrrp-scenarios"])?;
     fs::copy(target_dir().join("debug/mrrp-scenarios"), bin.join("mrrp-scenarios")).context("copying the scenarios")?;
     Ok(())

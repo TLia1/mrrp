@@ -2,7 +2,7 @@
 
 A display manager for Linux: it draws the login screen, checks who you are, starts your session and gets out of the way. Themes can look like anything, and almost nothing stays in memory while you work.
 
-**Status: M1, first login.** A text prompt asks for a name and a password, and Mango starts in a proper session. There is no graphical login screen yet, no configuration, and Mango is the only desktop it knows. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
+**Status: M2, configuration, users and sessions.** A text prompt offers the users and Wayland sessions that are installed and starts one properly, with the variables from the user's login shell. [`mrrp.toml`](packaging/mrrp.toml) has the settings, and `mrrp check` finds mistakes in it. There is no graphical login screen yet. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
 
 ## Developing
 
@@ -30,6 +30,20 @@ What CI checks:
 
 ```bash
 cargo xtask lint && cargo test --workspace
+```
+
+The fuzz targets `config`, `session_file` and `messages` need a nightly compiler and `cargo install cargo-fuzz`. They start from the examples in the last folder:
+
+```bash
+mkdir -p fuzz/corpus/config && cargo +nightly fuzz run config fuzz/corpus/config packaging
+```
+
+```bash
+mkdir -p fuzz/corpus/session_file && cargo +nightly fuzz run session_file fuzz/corpus/session_file /usr/share/wayland-sessions
+```
+
+```bash
+cargo +nightly fuzz run messages
 ```
 
 [tests/vm](tests/vm/README.md) explains the VM, and how to log in to it.

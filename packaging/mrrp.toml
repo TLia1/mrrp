@@ -1,0 +1,66 @@
+# Every setting of Mrrp, with its default.
+#
+# This file is documentation: Mrrp does not read it. Put what you want to
+# change in /etc/mrrp/mrrp.toml, or in a fragment in /etc/mrrp/conf.d/*.toml.
+# Fragments are read later, in the order of their names, and later files win,
+# setting by setting. `mrrp check` finds mistakes, and
+# `systemctl reload mrrp` applies the changes to the next login screen.
+
+version = 1                    # the format of this file
+
+[greeter]
+theme = "default"              # a folder in /etc/mrrp/themes or /usr/share/mrrp/themes
+renderer = "auto"              # auto (what the theme asks for) | cpu | gpu
+power = ["suspend", "restart", "power-off"]   # offered before login, also "hibernate"; [] hides them
+idle_exit = 30                 # seconds before an unused login screen goes away
+                               #   while someone is logged in
+# command = ["cage", "-s", "--", "my-greeter"]   # a greetd greeter instead of a theme
+
+[theme_options]                # whatever the theme declares
+# accent = "#cba6f7"
+# wallpaper = "wallpaper.png"  # relative to the theme, or an absolute path
+
+[display]
+scale = "auto"                 # auto | 1 | 1.5 | 2
+primary = "auto"               # the monitor with the login form: auto | "eDP-1"
+blank_after = 300              # seconds without input; 0 = never
+
+# [display.output.HDMI-A-1]    # per monitor, every key optional
+# mode = "2560x1440@144"
+# scale = 1
+# enabled = true
+
+[cursor]
+theme = "default"
+size = 24
+
+[input]
+layouts = "system"             # "system" = set by localectl; or ["fr:latin9", "us"]
+numlock = "keep"               # keep | on | off
+repeat = { delay = 400, rate = 30 }   # milliseconds, and keys per second
+tap_to_click = true
+
+[clock]                        # strftime formats, in the system's language
+time = "%H:%M"
+date = "%A %-d %B"
+
+[users]
+min_uid = 1000                 # who is listed; any name can be typed
+max_uid = 60513
+hide = []
+hide_shells = ["/usr/bin/nologin", "/usr/bin/false"]
+list = "auto"                  # auto (up to 7 users) | always | never (type the name)
+remember = true                # preselect the last user and their last session
+allow_root = false
+
+[sessions]
+default = "@last"              # "@last" or a session id such as "mango"
+hide = []
+environment = "login-shell"    # login-shell | profile (/etc/profile and ~/.profile) | clean
+reuse = true                   # logging in again returns to the running session
+start_timeout = 30             # seconds to wait for the session's first frame
+
+[autologin]
+# user = "alice"
+# session = "mango"            # without it, the user's last one
+again = false                  # after a logout too, not only at boot

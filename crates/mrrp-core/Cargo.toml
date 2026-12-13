@@ -10,7 +10,11 @@ publish.workspace = true
 [dependencies]
 postcard.workspace = true
 serde.workspace = true
+toml.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

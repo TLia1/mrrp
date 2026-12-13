@@ -23,6 +23,12 @@ const ALLOWED: &[&str] = &[
     "serde_core",
     "thiserror",
     "zeroize",
+    // The configuration. The others come with `toml`.
+    "serde_spanned",
+    "toml",
+    "toml_datetime",
+    "toml_parser",
+    "winnow",
 ];
 
 pub fn check() -> Result<()> {

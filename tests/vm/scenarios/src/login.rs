@@ -7,7 +7,7 @@ use std::process::Command;
 use anyhow::{Result, bail, ensure};
 
 use crate::inside;
-use crate::seat::{Seat, USER, configure_desktop, processes, sessions, wait_for};
+use crate::seat::{Seat, USER, asks_for_name, configure_desktop, processes, sessions, wait_for};
 
 pub fn run() -> Result<()> {
     configure_desktop()?;
@@ -28,7 +28,7 @@ pub fn run() -> Result<()> {
     ensure!(seat.active.get()? == session.vt()?, "the session's VT is not in front");
     println!("ok: session {} of {USER} is active on VT {}", session.id(), session.vt()?);
 
-    let desktops = processes(&["/usr/bin/mango"])?;
+    let desktops = processes(&["mango"])?;
     let [desktop] = desktops[..] else { bail!("Mango is not running once: {desktops:?}") };
     the_environment_is_complete(desktop)?;
 
@@ -46,7 +46,7 @@ pub fn run() -> Result<()> {
 
     // The login screen makes room for a new one when the session has settled.
     wait_for("the login screen is back in the background", || {
-        Ok(crate::seat::last_line()? == "Name:" && !crate::seat::console_text()?.contains("Starting"))
+        Ok(asks_for_name()? && !crate::seat::console_text()?.contains("Starting"))
     })?;
     ensure!(seat.active.get()? == session.vt()?, "the new login screen came to the front");
     println!("ok: a new login screen waits behind the desktop");
@@ -95,8 +95,8 @@ fn the_environment_is_complete(desktop: u32) -> Result<()> {
     for name in ["XDG_SESSION_ID", "XDG_VTNR", "PATH"] {
         ensure!(environment.contains_key(name), "{name} is not set");
     }
-    // The daemon's own.
-    for name in ["NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM"] {
+    // The daemon's own, and traces of how the environment was built.
+    for name in ["NOTIFY_SOCKET", "INVOCATION_ID", "JOURNAL_STREAM", "MRRP_SESSION", "SHLVL"] {
         ensure!(!environment.contains_key(name), "{name} is set");
     }
     println!("ok: the desktop has the environment of a session, and nothing of the service's");

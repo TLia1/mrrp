@@ -6,7 +6,9 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 
 use crate::inside;
-use crate::seat::{PASSWORD, Seat, USER, configure_desktop, console_text, failed_attempts, last_line, wait_for};
+use crate::seat::{
+    PASSWORD, Seat, USER, asks_for_name, configure_desktop, console_text, failed_attempts, last_line, wait_for,
+};
 
 const MESSAGE: &str = "Wrong name or password.";
 
@@ -38,7 +40,7 @@ pub fn run() -> Result<()> {
     let pressed = seat.keyboard.type_text("\n")?;
     wait_for("the login is refused again", || Ok(console_text()?.matches(MESSAGE).count() == 2))?;
     seat.keyboard.press(&[crate::keyboard::ESC])?;
-    wait_for("the name is asked for", || Ok(last_line()? == "Name:"))?;
+    wait_for("the name is asked for", asks_for_name)?;
     seat.keyboard.type_text(&format!("{USER}\n"))?;
     wait_for("the password is asked for", || Ok(last_line()? == "Password:"))?;
     let waited = pressed.elapsed();

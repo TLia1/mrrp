@@ -21,7 +21,10 @@ const UI_DEV_CREATE: c_ulong = 0x5501;
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 pub const ESC: u16 = 1;
+pub const TAB: u16 = 15;
+pub const E: u16 = 18;
 pub const ENTER: u16 = 28;
+pub const CTRL: u16 = 29;
 pub const SUPER: u16 = 125;
 pub const M: u16 = 50;
 const LAST_KEY: u16 = 127;
@@ -123,7 +126,7 @@ mod tests {
 
     #[test]
     fn keys_are_where_a_us_keyboard_has_them() {
-        for (c, code) in [('1', 2), ('-', 12), ('q', 16), ('t', 20), ('m', M), ('\n', ENTER)] {
+        for (c, code) in [('1', 2), ('-', 12), ('q', 16), ('t', 20), ('m', M), ('e', E), ('\n', ENTER)] {
             assert_eq!(key(c).unwrap(), code, "{c:?}");
         }
         assert!(key('!').is_err());

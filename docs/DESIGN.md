@@ -140,7 +140,7 @@ Arrows point from a part to what it uses. The greeter and the previewer share th
 | `mrrp-greetd` | `mrrp` | While a foreign greeter runs | Translates greetd's protocol into Mrrp's | |
 | `mrrp-dbus` | `mrrp-dbus` | Seconds, on demand | Answers `org.freedesktop.DisplayManager` for desktops that use it | |
 
-The daemon and the worker are one executable of about 450 kB: the daemon starts `/proc/self/exe worker`. They share their code pages, and a running daemon keeps starting matching workers after the package was upgraded.
+The daemon and the worker are one executable of about 780 kB: the daemon starts `/proc/self/exe worker`. They share their code pages, and a running daemon keeps starting matching workers after the package was upgraded.
 
 There is one worker per session for three reasons:
 
@@ -157,7 +157,7 @@ Each pair of processes shares an unnamed socket, so there is nothing on disk to 
 #[derive(Serialize, Deserialize)]
 pub enum FromGreeter {
     FirstFrame,                                  // the boot splash may end
-    Begin { attempt: u32, user: String, session: SessionId }, // open a PAM conversation
+    Begin { attempt: u32, user: String, session: SessionId, clean: bool }, // open a PAM conversation
     Cancel,                                      // the daemon kills that worker
     FarewellShown,                               // the last frame is on screen
     Covered,                                     // the session has drawn its first frame
@@ -168,10 +168,11 @@ pub enum FromGreeter {
 /// Daemon to greeter.
 #[derive(Serialize, Deserialize)]
 pub enum ToGreeter {
-    Hello { version: u32 },                      // the first message
+    Hello { version: u32, remembered: State },   // the first message; last user and sessions
     Conversation { attempt: u32 },               // carries the socket to the worker
     Starting { session: String },                // accepted: play the farewell
     Failed { reason: String, log: Vec<String> }, // the session died: say why
+    Autologin { user: String },                  // nobody has to type anything; Cancel stops it
     Ping,                                        // every 5 s while a login screen is shown
     Exit,
 }
@@ -189,7 +190,7 @@ pub enum Prompt {
 
 The greeter numbers its attempts. A `Conversation` may still be on its way when the user has already gone back to the name, and the number tells it apart from the next one.
 
-These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered`, `Power`, `Ping` and `Alive` do not exist in M1.
+These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Covered`, `Power`, `Ping` and `Alive` do not exist yet.
 
 A session is named by its id, never by a command. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
 
@@ -209,6 +210,8 @@ Property tests feed it events in random order and check what must always hold:
 - The VT in front always has a living owner.
 - The greeter is never told to exit before the session covers the screen and has then survived its settling time.
 - Whatever fails, the next state shows a login screen or a session.
+
+They found two flaws that no one had thought of. The kernel can give a VT's number to a new session before the old one's worker is gone, so "the session on VT 3 has ended" may be about the wrong one. And when a switch back to a running session fails, the VT in front may have lost its session meanwhile, with nobody left to leave it.
 
 ### Login flow
 
@@ -254,6 +257,7 @@ mrrp/
 │   └── mrrp-dbus/          # org.freedesktop.DisplayManager front end
 ├── themes/                 # bundled themes
 ├── packaging/              # unit, PAM files, sysusers, tmpfiles, PKGBUILD
+├── fuzz/                   # fuzz targets, a workspace of its own
 ├── xtask/                  # cargo xtask vm | test | lint | deps, later memory | golden | dist
 ├── tests/vm/
 │   ├── init/               # the VM's first process
@@ -267,19 +271,21 @@ mrrp/
 
 | Crate | Main dependencies |
 | --- | --- |
-| `mrrp-core` | `serde`, `toml`, `postcard`, `zeroize` |
+| `mrrp-core` | `serde`, `toml`, `postcard`, `zeroize`; `proptest` for its tests |
 | `mrrp-sys` | `libc`, `rustix`, `zeroize`, and the system's libpam |
 | `mrrpd` | `mrrp-core`, `mrrp-sys`, nothing else |
 | `mrrp-theme` | `slint-interpreter`, `image` |
 | `mrrp-greeter` | `mrrp-theme`, `drm`, `input`, `xkbcommon`, `libseat`, `udev`, `xcursor`, `landlock` |
 | `mrrp-preview` | `mrrp-theme`, `slint` with its winit backend |
+| `mrrp-cli` | `mrrp-core`, `clap` |
 | `mrrp-greetd`, `mrrp-dbus` | `greetd_ipc`; `zbus` |
 
 Build rules that matter from day one:
 
 - `mrrp-core` has `#![forbid(unsafe_code)]`. In `mrrp-sys`, every `unsafe` block carries a `// SAFETY:` comment, enforced by Clippy's `undocumented_unsafe_blocks`, and `unsafe_op_in_unsafe_fn` is denied everywhere. `cargo xtask lint`, which CI runs, turns every warning into an error.
 - `cargo xtask deps`, a part of `lint`, reads `cargo tree` for `mrrpd` and fails when a crate outside the short allow-list in `xtask/src/deps.rs` appears.
-- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. The prototypes came out at 450 kB for `mrrpd` and 14.8 MB for the greeter.
+- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. `mrrpd` comes out at about 780 kB, the greeter's prototype at 14.8 MB.
+- The fuzz targets need a nightly compiler to run, but `cargo xtask lint` checks with the stable one that they still build.
 - Slint is pinned to an exact version (`=1.19.1`). Themes depend on its behaviour, so upgrading it is a deliberate change with new golden images.
 - File descriptors are always `OwnedFd` or `BorrowedFd`. One stray `close(4)` in the prototype closed the worker's own signal descriptor and hung every VT switch.
 
@@ -295,11 +301,11 @@ Behaviour lives in `mrrp.toml`, looks live in a theme folder, and what Mrrp reme
 | `/etc/mrrp/conf.d/*.toml` | Fragments, read after it in name order | You, other packages |
 | `/etc/mrrp/themes/<name>/` | Your own themes; they win over packaged ones | You |
 | `/usr/share/mrrp/themes/<name>/` | Packaged themes | Packages |
-| `/usr/lib/mrrp/mrrp.toml` | Every key with its default and a comment | The Mrrp package |
+| `/usr/lib/mrrp/mrrp.toml` | Every key with its default and a comment, to read and copy from. Mrrp does not read it: the defaults are built in, and a test compares the two | The Mrrp package |
 | `/etc/pam.d/mrrp`, `mrrp-greeter`, `mrrp-autologin` | PAM stacks | The package, the administrator |
 | `/var/lib/mrrp/` | Last user and session, avatars set with `mrrp avatar` | `mrrpd`, as root |
 | `/var/cache/mrrp/` | Wallpapers scaled to each monitor | The greeter only; root never opens it |
-| `/run/mrrp/` | Control socket, last crash report | `mrrpd`, as root |
+| `/run/mrrp/` | Control socket, last crash report, a note that autologin has had its turn | `mrrpd`, as root |
 
 Later files win key by key. Arrays are replaced, not joined, so the result is easy to predict. `systemctl reload mrrp` reads everything again and applies it to the next login screen; one that is being used is left alone.
 
@@ -357,7 +363,7 @@ allow_root = false
 [sessions]
 default = "@last"              # "@last" or a session id such as "mango"
 hide = []
-environment = "login-shell"    # login-shell | profile | clean
+environment = "login-shell"    # login-shell | profile (/etc/profile and ~/.profile) | clean
 reuse = true                   # logging in again returns to the running session
 start_timeout = 30             # seconds to wait for the session's first frame
 
@@ -371,16 +377,16 @@ again = false                  # after a logout too, not only at boot
 
 - Parse in two passes, as in Catnip: text to a table with positions (`toml::de::DeTable`), then typed getters with defaults. The second pass collects every problem instead of stopping at the first.
 - An unknown key is a warning, with a did-you-mean suggestion. A key of the wrong type is an error for that key only: its default applies, and so does the rest of the file.
-- `mrrp check` runs the same code and prints the same messages.
+- `mrrp check` runs the same code and prints the same messages, with the whole path of each file. It fails if there is an error, not if there are only warnings.
 - The daemon needs about ten keys and drops the rest after reading. The greeter reads the files itself.
 
 ### When the config is broken
 
-A file that is not valid TOML is skipped as a whole and the layer below it applies. The login screen shows one line such as `mrrp.toml:12:9 expected a string`, and the journal has the full list. Logging in always stays possible, because every key has a built-in default.
+A file that is not valid TOML is skipped as a whole and the layer below it applies. The login screen shows one line such as `mrrp.toml:12:9 clock.time: expected a string, not a number`, and how many more there are. The journal has the full list. Logging in always stays possible, because every key has a built-in default.
 
 ### Coming from SDDM
 
-`mrrp import-sddm` reads `/etc/sddm.conf` and `/etc/sddm.conf.d/`, then prints the equivalent `mrrp.toml`.
+`mrrp import-sddm` reads `/usr/lib/sddm/sddm.conf.d/`, `/etc/sddm.conf.d/` and `/etc/sddm.conf`, as SDDM does, then prints the equivalent `mrrp.toml`. It writes only what differs from Mrrp's defaults. What an administrator has set and Mrrp has no setting for is listed in a comment, with the reason.
 
 | SDDM | Mrrp |
 | --- | --- |
@@ -407,6 +413,7 @@ Mrrp lists sessions from the same `.desktop` files as every display manager, and
 - A session's id is its file name without `.desktop`. X11 sessions get the prefix `x11:`, so `plasma` and `x11:plasma` can coexist.
 - The keys used are `Name` (in the system's language), `Exec`, `TryExec`, `DesktopNames`, `Hidden` and `NoDisplay`. A session whose `TryExec` is missing is left out.
 - `Exec` is split with the quoting rules of the Desktop Entry specification, and field codes such as `%U` are dropped. The command never goes through a shell.
+- A session with `NoDisplay=true` is not offered, but `sessions.default` may name it. X11 sessions are not offered before M8.
 
 The greeter sends only the id. The worker reads the file again, as root, from folders only root can write.
 
@@ -429,8 +436,8 @@ let error = match std::env::args().nth(1).as_deref() {
         .arg("-c")
         .arg(r#"[ -r /etc/profile ] && . /etc/profile
                 [ -r "$HOME/.profile" ] && . "$HOME/.profile"
-                exec "$0" shell"#)
-        .arg(&me)
+                exec "$0" "$@""#)
+        .args([&me, "shell", &shell])
         .exec(),
     // 2. A "-" in front of argv[0] makes any shell a login shell.
     None | Some("shell") => Command::new(&shell)
@@ -442,9 +449,17 @@ let error = match std::env::args().nth(1).as_deref() {
 };
 ```
 
-The only text a shell ever sees is a fixed string without special characters, so there is nothing to quote. Tried with bash and fish *(laptop)*: variables from all the files arrived, in 23 ms.
+The only text a shell ever sees is a fixed string without special characters, so there is nothing to quote. If `mrrp-exec` itself is in a folder whose name a shell could misunderstand, it refuses. The worker names the session in `MRRP_SESSION`, and the third step removes that variable again, together with what the shells leave behind (`SHLVL`, `OLDPWD`).
 
-`sessions.environment = "clean"` skips the first two steps. The login screen offers it when a session dies at once, since a broken `config.fish` would otherwise lock its owner out.
+The `shells` scenario logs in with every shell that is installed out of bash, zsh, fish and tcsh. With bash, zsh and fish *(VM)*, variables from all the files arrived, in 23 ms *(laptop)*. tcsh is still to be tried.
+
+| `sessions.environment` | Steps |
+| --- | --- |
+| `login-shell` | All three |
+| `profile` | `sh` reads the two profile files, then the third step. The user's own shell is not involved |
+| `clean` | Only the third step |
+
+The login screen offers `clean` when a session dies at once, since a broken `config.fish` would otherwise lock its owner out. In the text greeter that is Ctrl+E.
 
 ### Users
 
@@ -454,7 +469,9 @@ The only text a shell ever sees is a fixed string without special characters, so
 
 ### Logging in twice
 
-When the user already has a session, Mrrp unlocks it and switches to it. Two graphical sessions of one user share a single `systemd --user` and one D-Bus, which most desktops do not support. `sessions.reuse = false` allows it anyway.
+When the user already has a session, Mrrp unlocks it and switches to it. The worker asks logind for it right after the password was accepted (`loginctl show-user`, then `show-session`), so sessions that something else has started are found too, and the daemon speaks no D-Bus. It must be graphical, on `seat0` and not `closing`. After an autologin Mrrp only switches: a session that somebody has locked still takes a password.
+
+Two graphical sessions of one user share a single `systemd --user` and one D-Bus, which most desktops do not support. `sessions.reuse = false` allows it anyway.
 
 ## Authentication
 
@@ -511,7 +528,9 @@ session     required    pam_systemd.so class=user-light
 - `system-login` already brings `pam_loginuid`, `pam_keyinit`, `pam_systemd` and `pam_env` on Arch. Other distributions need their own files, so packages ship them and Mrrp compiles none in.
 - The `-` in front of a line means that a module that is not installed is skipped silently.
 - `class=user-light` keeps logind from starting a `systemd --user` for the login screen (see [Memory](#memory)). It needs systemd 258; older systems use `class=greeter`. The worker must leave `XDG_SESSION_CLASS` unset here, because the variable wins over the file.
-- `mrrp-autologin` replaces the password check with `pam_permit` but keeps `pam_nologin`, `pam_shells` and `pam_faillock preauth`. On an encrypted disk, `pam_systemd_loadkey.so` can pass the disk's passphrase on, so that the keyring opens without a password.
+- `mrrp-autologin` replaces the password check with `pam_permit` but keeps `pam_nologin`, `pam_shells` and `pam_faillock preauth`. On an encrypted disk, `pam_systemd_loadkey.so` passes the disk's passphrase on, so that the keyring opens without a password if the two are the same.
+
+Autologin happens once after the computer was started, and after each logout with `autologin.again`. A note in `/run/mrrp` tells a daemon that was restarted, or started after an update, that the first time is over. While the autologin is under way, the login screen says so, and Esc stops it. If it fails, for example because the password has expired, the login screen says why and asks for a name.
 
 ### The binding
 
@@ -704,7 +723,7 @@ While a user is logged in, Mrrp is two sleeping processes. The target is at most
 | Greeter, login screen shown | 40,000 kB | 20,100 kB | 31,700 kB | 34,900 kB |
 | Greeter, user logged in | 0 | 0 | 0 | 0 |
 
-The targets leave room because the prototype daemon has no config, no control socket and no state. The greeter's figure is for one 1080p monitor with a wallpaper. Two screen buffers of 8.3 MB come on top, in the graphics driver.
+The targets leave room because the prototype daemon has no config, no control socket and no state. With config and state (M2), the daemon has 180 kB of private memory and a session's worker 852 kB *(VM)*. The greeter's figure is for one 1080p monitor with a wallpaper. Two screen buffers of 8.3 MB come on top, in the graphics driver.
 
 ### Compared with SDDM
 
@@ -1190,12 +1209,12 @@ version = 1
 last_user = "alice"
 
 [last_session]
-alice = "mango"
+"alice" = "mango"
 ```
 
-The daemon writes it after a successful login, only if something changed: into a temporary file, synced, then renamed over the old one. A state file that cannot be read is treated as empty.
+The daemon writes it once a session has settled, only if something changed: into a temporary file, synced, then renamed over the old one. A session that dies at once is therefore not the one that is offered next time. A state file that cannot be read is treated as empty.
 
-The greeter receives these values in its first message and cannot write them. SDDM and its KDE successor give the login screen's user a home folder instead, and root working in that folder is what led to the second flaw under [Lessons from other display managers](#lessons-from-other-display-managers).
+The greeter receives these values in its first message and cannot write them. With `users.remember = false` it receives none, and nothing is written. SDDM and its KDE successor give the login screen's user a home folder instead, and root working in that folder is what led to the second flaw under [Lessons from other display managers](#lessons-from-other-display-managers).
 
 ### Control socket
 
@@ -1304,6 +1323,15 @@ The messages between daemon and worker carry a version number, so a new daemon c
 
 `mrrpd text-greeter` asks for a name and a password on a plain console, over the same protocol as the graphical one. It needs no library, no font and no graphics driver. It is the first greeter to be written (M1), and afterwards it stays as the fallback.
 
+| Key | Action |
+| --- | --- |
+| Enter | Submit. Without a name, the one in brackets |
+| Tab, at the name | The next session |
+| Ctrl+E, at the name | Start the session with a clean environment, or not after all |
+| Esc | Back to the name |
+
+Which users and sessions are offered, and which of them are selected, is decided in `mrrp-core` (`offer`), so that every greeter agrees.
+
 ### Logging
 
 - Daemon, worker and greeter write to the journal. Each line carries the milliseconds since the last key event, so one login reads as a timeline.
@@ -1381,7 +1409,7 @@ The package is called `mrrp` and installs:
 | Path | Contents |
 | --- | --- |
 | `/usr/bin/mrrp` | The command |
-| `/usr/lib/mrrp/` | `mrrpd`, `mrrp-exec`, `mrrp-greeter`, `mrrp-greetd`, default configuration |
+| `/usr/lib/mrrp/` | `mrrpd`, `mrrp-exec`, `mrrp-greeter`, `mrrp-greetd`, and `mrrp.toml` with every setting |
 | `/usr/share/mrrp/themes/` | Bundled themes |
 | `/usr/lib/systemd/system/mrrp.service` | The unit |
 | `/usr/lib/sysusers.d/mrrp.conf` | `u mrrp - "Mrrp login screen" /var/cache/mrrp` |
@@ -1419,9 +1447,11 @@ FileDescriptorStorePreserve=yes
 KillMode=mixed
 # For pam_systemd_loadkey and autologin on encrypted disks.
 KeyringMode=inherit
-RuntimeDirectory=mrrp
-RuntimeDirectoryPreserve=restart
 StateDirectory=mrrp
+# Says that an autologin has had its turn, so it lasts until the computer is
+# switched off.
+RuntimeDirectory=mrrp
+RuntimeDirectoryPreserve=yes
 # No NoNewPrivileges=, ProtectSystem=, PrivateTmp= or SystemCallFilter= here:
 # every session is forked from this service and would inherit them.
 
@@ -1455,10 +1485,15 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | --- | --- |
 | `lost-switch` | A VT switch that the kernel forgot is asked for again and succeeds |
 | `login` | The session is active on `seat0` with class `user` and type `wayland`, and there was no gap |
+| `shells` | Variables from `/etc/profile`, `~/.profile` and the shell's own file reach the desktop with every installed shell; a shell that fails keeps nobody out |
+| `choose-session` | The sessions that are installed and not hidden are offered, and user and session are remembered |
 | `wrong-password` | The message appears within 50 ms, the next attempt waits for PAM's delay, `pam_faillock` has one record |
 | `abandon` | Choosing another user ends the first worker and leaves no `pam_faillock` record |
 | `exit-at-once`, `crash-late` | The login screen is back and says why |
 | `logout`, `switch-user`, `log-in-again` | The right VT is in front, the greeter comes and goes |
+| `autologin` | The desktop is there without a password, once, or after each logout too |
+| `broken-config` | The login screen, the journal and `mrrp check` say where the mistakes are, and logging in works |
+| `root` | Root stays out, unless `users.allow_root` says otherwise |
 | `daemon-kill`, `daemon-restart`, `daemon-stop-start` | The session never notices, and its later end is still seen |
 | `worker-kill` | The desktop goes on, and the login screen comes when it ends |
 | `broken-service` | A text login on tty1 after five failures |
@@ -1722,17 +1757,21 @@ Until M7, Mrrp runs beside SDDM and never instead of it. Keep SDDM installed for
 This starts the development build as a system service with its login screen on VT 8, next to the running SDDM. Ctrl+Alt+F8 shows it.
 
 ```bash
-sudo systemd-run --unit=mrrp-dev --service-type=notify --property=KeyringMode=inherit --property=FileDescriptorStoreMax=64 "$PWD/target/release/mrrpd" --vt 8
+sudo systemd-run --unit=mrrp-dev --service-type=notify --property=KeyringMode=inherit --property=FileDescriptorStoreMax=64 /usr/local/lib/mrrp/mrrpd --vt 8
 ```
 
-With `--vt`, the daemon leaves VT 1 and Plymouth alone. `sudo systemctl stop mrrp-dev` ends it. The program, the PAM files and the `mrrp` user must be there first:
+With `--vt`, the daemon leaves VT 1 and Plymouth alone. `sudo systemctl stop mrrp-dev` ends it. The programs, the PAM files and the `mrrp` user must be there first. `mrrp-exec` runs as the user who logs in, so it cannot stay in a home folder that is closed to others:
 
 ```bash
 cargo build --release --package mrrpd
 ```
 
 ```bash
-sudo install -m644 -t /etc/pam.d packaging/pam.d/mrrp packaging/pam.d/mrrp-greeter
+sudo install -D -t /usr/local/lib/mrrp target/release/mrrpd target/release/mrrp-exec
+```
+
+```bash
+sudo install -m644 -t /etc/pam.d packaging/pam.d/mrrp packaging/pam.d/mrrp-greeter packaging/pam.d/mrrp-autologin
 ```
 
 ```bash

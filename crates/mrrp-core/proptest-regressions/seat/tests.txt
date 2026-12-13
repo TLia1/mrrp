@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 65e066a683476ba53abdeef6e37055d63acf4ddba31989733861b0c4ec3db7d1 # shrinks to at_boot = true, surprises = [Work(1, false), Begin("alice")]
+cc 327abb5712aa4261085bbb396e580f9a710108ab0730c49fa5d4b8bb5717c8bd # shrinks to at_boot = false, surprises = [Begin("alice"), Begin("alice"), Begin("alice"), Work(3, true), Work(1, false), Work(2, false), Begin("alice"), Work(3, true), Work(3, true), Wait(400), Work(2, false)]
+cc e3e7675d5fabcef60df5e2f2133e566f9cd7903aba10a11ad90f39ae812876bd # shrinks to at_boot = false, surprises = [Begin("alice"), Begin("alice"), Work(1, false), Work(1, false), Go(3), Wait(3100), Work(2, true), Goodbye, Work(2, true), Go(4), Wait(3100), Work(0, false), Begin("alice"), Work(0, false), Work(2, true), Forget, Crash(3)]
+cc 054617187ff5634c8fafdc046a4eccde760929738b648d3b4c6ebc8eb04efbdd # shrinks to at_boot = true, surprises = [Wait(10), Wait(10), Wait(10), Wait(10), Wait(10), Wait(10), Work(1, true), Begin("alice"), Wait(10), Work(5, true), Goodbye, Switch, Wait(3100), Work(0, false), Begin("carol"), Work(3, false), Work(2, true), Wait(3100), Forget]

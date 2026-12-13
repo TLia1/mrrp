@@ -31,18 +31,27 @@ pub struct Seat {
 impl Seat {
     /// Starts Mrrp as systemd would at boot, and waits for the login screen.
     pub fn start() -> Result<Self> {
-        let seat = Self { keyboard: Keyboard::new()?, active: ActiveVt::open()? };
+        let seat = Self::without_mrrp()?;
         run("systemctl", &["start", "mrrp.service"])?;
-        wait_for("the login screen asks for a name", || Ok(last_line()? == "Name:"))?;
+        wait_for("the login screen asks for a name", asks_for_name)?;
         ensure!(seat.active.get()? == LOGIN_VT, "the login screen is not in front");
         Ok(seat)
+    }
+
+    pub fn without_mrrp() -> Result<Self> {
+        Ok(Self { keyboard: Keyboard::new()?, active: ActiveVt::open()? })
     }
 
     /// Types name and password as fast as the keyboard can, and waits until
     /// the desktop has started and [`inside`] has run in it.
     pub fn log_in(&self) -> Result<Session> {
-        ensure!(last_line()? == "Name:", "the login screen does not ask for a name:\n{}", console_text()?);
+        ensure!(asks_for_name()?, "the login screen does not ask for a name:\n{}", console_text()?);
         self.keyboard.type_text(&format!("{USER}\n{PASSWORD}\n"))?;
+        self.desktop()
+    }
+
+    /// Waits until the desktop has started and [`inside`] has run in it.
+    pub fn desktop(&self) -> Result<Session> {
         let session = wait_for_some("the user is logged in", user_session)?;
         wait_for("the desktop has started", || Ok(Path::new(inside::REPORT).exists()))?;
         Ok(session)
@@ -61,6 +70,33 @@ pub fn configure_desktop() -> Result<()> {
     Ok(())
 }
 
+/// Writes `/etc/mrrp/mrrp.toml`.
+pub fn configure(text: &str) -> Result<()> {
+    fs::create_dir_all("/etc/mrrp")?;
+    fs::write("/etc/mrrp/mrrp.toml", text)?;
+    Ok(())
+}
+
+/// Installs sessions as a package would, from the names of their files and
+/// what these contain. `/usr` is the host's and cannot be written to, so they
+/// are in a file system of their own.
+pub fn install_sessions(files: &[(&str, &str)]) -> Result<()> {
+    run("mount", &["-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/usr/local/share"])?;
+    let folder = Path::new("/usr/local/share/wayland-sessions");
+    fs::create_dir(folder)?;
+    for (name, text) in files {
+        fs::write(folder.join(format!("{name}.desktop")), text)?;
+    }
+    Ok(())
+}
+
+/// Writes a program for a session to start.
+pub fn write_script(path: &str, script: &str) -> Result<()> {
+    fs::write(path, script)?;
+    run("chmod", &["755", path])?;
+    Ok(())
+}
+
 /// Puts another program in the place of Mango, for as long as the result lives.
 pub struct FakeDesktop;
 
@@ -69,8 +105,7 @@ const DESKTOP: &str = "/usr/bin/mango";
 impl FakeDesktop {
     pub fn new(script: &str) -> Result<Self> {
         let path = "/run/fake-mango";
-        fs::write(path, script)?;
-        run("chmod", &["755", path])?;
+        write_script(path, script)?;
         run("mount", &["--bind", path, DESKTOP])?;
         Ok(Self)
     }
@@ -124,7 +159,7 @@ pub fn sessions() -> Result<Vec<Session>> {
 }
 
 /// The test user's session on the seat, once it is in front.
-fn user_session() -> Result<Option<Session>> {
+pub fn user_session() -> Result<Option<Session>> {
     Ok(sessions()?.into_iter().find(|session| {
         session.get("Name") == USER && session.get("Seat") == "seat0" && session.get("Active") == "yes"
     }))
@@ -183,6 +218,24 @@ pub fn console_text() -> Result<String> {
 /// The last line with something on it: usually the prompt.
 pub fn last_line() -> Result<String> {
     Ok(console_text()?.lines().last().unwrap_or_default().to_owned())
+}
+
+/// Whether the login screen waits for a name, with nothing typed yet. It may
+/// have one in brackets to offer.
+pub fn asks_for_name() -> Result<bool> {
+    let line = last_line()?;
+    Ok(line == "Name:" || (line.starts_with("Name [") && line.ends_with("]:")))
+}
+
+/// Restarts Mrrp and waits for its new login screen. What the old one has
+/// written stays on the console until then.
+pub fn restart_mrrp() -> Result<()> {
+    let before = greeters()?;
+    run("systemctl", &["restart", "mrrp.service"])?;
+    wait_for("there is a new login screen", || {
+        Ok(!greeters()?.iter().any(|greeter| before.contains(greeter)) && asks_for_name()?)
+    })?;
+    Ok(())
 }
 
 /// Runs a program and returns what it printed.

@@ -14,6 +14,8 @@ StartLimitBurst=5
 [Service]
 Type=notify
 ExecStart=/usr/lib/mrrp/mrrpd
+# Reads the configuration again. Sessions, and a login screen in use, stay.
+ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=0
 # Restart without passing through "failed", so OnFailure= fires only when Mrrp gives up.
@@ -21,6 +23,11 @@ RestartMode=direct
 KillMode=mixed
 # For pam_systemd_loadkey and autologin on encrypted disks.
 KeyringMode=inherit
+StateDirectory=mrrp
+# Says that an autologin has had its turn, so it lasts until the computer is
+# switched off.
+RuntimeDirectory=mrrp
+RuntimeDirectoryPreserve=yes
 # No NoNewPrivileges=, ProtectSystem=, PrivateTmp= or SystemCallFilter= here:
 # every session is forked from this service and would inherit them.
 

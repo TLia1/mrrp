@@ -12,6 +12,9 @@ pub enum Key {
     Clear,
     /// Esc, or Ctrl+C.
     Escape,
+    Tab,
+    /// Ctrl+E: a clean environment.
+    Clean,
 }
 
 /// Turns bytes into keys, and passes over what the greeter has no use for,
@@ -46,6 +49,8 @@ impl Decoder {
                 0x08 | 0x7f => on_key(Key::Backspace),
                 0x15 => on_key(Key::Clear),
                 0x03 => on_key(Key::Escape),
+                b'\t' => on_key(Key::Tab),
+                0x05 => on_key(Key::Clean),
                 &ESC if rest.is_empty() => on_key(Key::Escape),
                 &ESC => bytes = &rest[sequence_len(rest)..],
                 0x20..0x7f => on_key(Key::Char(char::from(*first))),
@@ -97,6 +102,7 @@ mod tests {
     fn letters_and_editing() {
         assert_eq!(keys(&[b"aB 1\r"]), [Key::Char('a'), Key::Char('B'), Key::Char(' '), Key::Char('1'), Key::Enter]);
         assert_eq!(keys(&[b"\x7f\x08\x15\n"]), [Key::Backspace, Key::Backspace, Key::Clear, Key::Enter]);
+        assert_eq!(keys(&[b"\t\x05"]), [Key::Tab, Key::Clean]);
         assert_eq!(keys(&[b"\x00\x01\x1f"]), []);
     }
 

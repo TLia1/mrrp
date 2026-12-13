@@ -34,7 +34,7 @@ enum Cli {
     ///
     /// Each leaves its files in a folder of its own in target/vm/test.
     Test(TestArgs),
-    /// rustfmt check, Clippy (warnings denied), and `deps`.
+    /// rustfmt check and Clippy (warnings denied), also for the fuzz targets, and `deps`.
     Lint,
     /// Check that nothing but a short list of crates ends up in mrrpd.
     Deps,
@@ -79,6 +79,10 @@ fn main() -> ExitCode {
 fn lint() -> Result<()> {
     cargo(&["fmt", "--all", "--check"])?;
     cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])?;
+    // A workspace of its own. Nothing else would notice when it stops building.
+    let fuzz = ["--manifest-path", "fuzz/Cargo.toml"];
+    cargo(&[&["fmt", "--check"], &fuzz[..]].concat())?;
+    cargo(&[&["clippy"], &fuzz[..], &["--target-dir", "target/fuzz", "--", "-D", "warnings"]].concat())?;
     deps::check()
 }
 

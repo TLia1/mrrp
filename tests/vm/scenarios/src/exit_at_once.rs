@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 use mrrp_sys::vt::{Display, Vt};
 
 use crate::seat::{
-    FakeDesktop, LOGIN_VT, PASSWORD, Seat, USER, configure_desktop, console_text, last_line, no_user_session, wait_for,
-    workers,
+    FakeDesktop, LOGIN_VT, PASSWORD, Seat, USER, asks_for_name, configure_desktop, console_text, no_user_session,
+    wait_for, workers,
 };
 
 const STATE: &str = "/home/tester/state";
@@ -39,7 +39,7 @@ pub fn run() -> Result<()> {
     ensure!(text.contains("exit status 3"), "the exit status is missing:\n{text}");
     ensure!(text.contains("  line 6\n  no display to open"), "the last lines of the log are missing:\n{text}");
     ensure!(!text.contains("line 1\n"), "the log is too long:\n{text}");
-    ensure!(last_line()? == "Name:", "the login screen does not ask for a name:\n{text}");
+    ensure!(asks_for_name()?, "the login screen does not ask for a name:\n{text}");
     println!("ok: the login screen is back and says why");
 
     let state = fs::read_to_string(STATE).context("the script did not run")?;

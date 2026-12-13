@@ -12,7 +12,7 @@ Inside the VM, `/share/bin` has the freshly built programs, and what is written 
 
 ## Logging in
 
-`cargo xtask vm` shows Mrrp's login screen. The user is `tester`, the password `mrrp`, and `sudo` takes the same. The keyboard layout is `us`. Super+M leaves Mango (`etc/mango/config.conf`). Root has no password and cannot log in; use `cargo xtask vm --shell` for a root shell. `exit` ends the VM, and Ctrl+A X does when it hangs.
+`cargo xtask vm` shows Mrrp's login screen. Enter takes the user in brackets. The user is `tester`, the password `mrrp`, and `sudo` takes the same. The keyboard layout is `us`. Super+M leaves Mango (`etc/mango/config.conf`). Root has no password and cannot log in; use `cargo xtask vm --shell` for a root shell. `exit` ends the VM, and Ctrl+A X does when it hangs.
 
 The system users that packages need are not in `etc/passwd`: `systemd-sysusers` adds them at each boot.
 
@@ -23,5 +23,7 @@ The VM has only been tried on Arch, and `etc/pam.d` is Arch's. Another distribut
 1. Write it in `scenarios/src/` and add its name in `scenarios/src/main.rs`. It runs as root, and fails by returning an error. `seat.rs` starts Mrrp, types on a virtual keyboard, reads what the login screen shows and asks logind about sessions.
 2. Add the name to `ALL` in `xtask/src/scenarios.rs`.
 3. Try it with `cargo xtask test NAME`, or by hand in `cargo xtask vm --shell` with `mrrp-scenarios NAME`.
+
+The `shells` scenario needs the shells it is about: it says which of bash, zsh, fish and tcsh this computer does not have.
 
 Each scenario boots a VM of its own. Its files are in `target/vm/test/NAME`.

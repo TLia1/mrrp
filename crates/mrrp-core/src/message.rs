@@ -16,8 +16,12 @@ use serde::Deserialize;
 pub use serde::{Serialize, de::DeserializeOwned};
 pub use zeroize::Zeroizing;
 
+use crate::config::Environment;
+use crate::session::SessionId;
+use crate::state::State;
+
 /// The first message on a socket carries it.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The longest encoded message.
 pub const MAX_LEN: usize = 4096;
@@ -60,9 +64,12 @@ pub enum FromGreeter {
     /// The login screen can be seen and used.
     FirstFrame,
     /// Open a PAM conversation. Ends the one before. `attempt` is different
-    /// each time, and comes back in [`ToGreeter::Conversation`].
-    Begin { attempt: u32, user: String, session: SessionId },
-    /// End the conversation. The daemon kills that worker.
+    /// each time, and comes back in [`ToGreeter::Conversation`]. `clean`
+    /// starts the session without what the user's shell would set: that may
+    /// be what ended the last one.
+    Begin { attempt: u32, user: String, session: SessionId, clean: bool },
+    /// End the conversation, or stop a login without a password. The daemon
+    /// kills that worker.
     Cancel,
     /// The last frame is on screen: the session may take over.
     FarewellShown,
@@ -71,8 +78,9 @@ pub enum FromGreeter {
 /// Daemon to greeter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToGreeter {
-    /// The first message.
-    Hello { version: u32 },
+    /// The first message. `remembered` is empty if nothing should be
+    /// preselected.
+    Hello { version: u32, remembered: State },
     /// Carries the socket to the worker: [`Prompt`]s in, [`Answer`]s out.
     /// It may belong to an attempt that has been cancelled since.
     Conversation { attempt: u32 },
@@ -82,6 +90,9 @@ pub enum ToGreeter {
     Failed { reason: String, log: Vec<String> },
     /// The work is done.
     Exit,
+    /// This user is being logged in without a password. [`Self::Starting`]
+    /// or [`Self::Failed`] follows, unless [`FromGreeter::Cancel`] is faster.
+    Autologin { user: String },
 }
 
 /// Worker to greeter, on their own socket.
@@ -107,23 +118,37 @@ pub struct Answer(pub Secret);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToWorker {
     /// The first message. Carries a socket: for a login the one to the
-    /// greeter, for a greeter the one to the daemon.
+    /// greeter, for a greeter the one to the daemon. An autologin has nobody
+    /// to talk to, and so none.
     Start { version: u32, job: Job },
     /// After [`FromWorker::Accepted`]: open the session on this VT.
     OpenSession { vt: u32 },
     /// The VT is in front: start the desktop.
     Go,
     /// The VT is in the background, or never came to the front: put it
-    /// back, close the session and end.
+    /// back, close the session and end. Instead of [`Self::OpenSession`]:
+    /// no other session is needed.
     Release,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Job {
     /// Ask for a password, then run the user's session.
-    Login { user: String, session: SessionId },
+    Login(Login),
     /// Run the login screen on this VT.
     Greeter { vt: u32 },
+    /// Run the user's session without asking for a password.
+    Autologin(Login),
+}
+
+/// Who wants in, and what the configuration says about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub user: String,
+    /// None: the first one that is installed.
+    pub session: Option<SessionId>,
+    pub environment: Environment,
+    pub allow_root: bool,
 }
 
 /// Worker to daemon.
@@ -132,8 +157,9 @@ pub enum FromWorker {
     /// Wrong name or password. Sent before the greeter hears of it, so that
     /// the daemon knows about the delay when the greeter tries again.
     Denied { retry_after_ms: u32 },
-    /// This user may log in.
-    Accepted { user: String },
+    /// This user may log in. Modules may have changed the name, and the
+    /// session is the one that will be started.
+    Accepted { user: String, session: SessionId, running: Option<Running> },
     /// logind knows the session, and its VT is ready to come to the front.
     SessionOpen,
     /// The session could not be opened. The worker ends by itself.
@@ -144,41 +170,13 @@ pub enum FromWorker {
     Log(Vec<String>),
 }
 
-/// Names an installed session: never a command, and never a path.
+/// A graphical session that a user already has on this seat, whoever has
+/// started it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct SessionId(String);
-
-impl SessionId {
-    const MAX_LEN: usize = 128;
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for SessionId {
-    type Error = Malformed;
-
-    fn try_from(id: String) -> Result<Self, Malformed> {
-        let allowed = |c: char| c != '/' && !c.is_control();
-        if id.is_empty() || id.len() > Self::MAX_LEN || id.starts_with('.') || !id.chars().all(allowed) {
-            return Err(Malformed);
-        }
-        Ok(Self(id))
-    }
-}
-
-impl From<SessionId> for String {
-    fn from(id: SessionId) -> Self {
-        id.0
-    }
-}
-
-impl fmt::Display for SessionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
+pub struct Running {
+    /// What logind calls it.
+    pub id: String,
+    pub vt: u32,
 }
 
 /// A password, or whatever else was asked for. Wiped when it is dropped,
@@ -235,13 +233,22 @@ mod tests {
     #[test]
     fn messages_survive_the_trip() {
         there_and_back(&FromGreeter::FirstFrame);
-        there_and_back(&FromGreeter::Begin { attempt: 1, user: "älice".into(), session: session("x11:plasma") });
-        there_and_back(&ToGreeter::Hello { version: VERSION });
+        there_and_back(&FromGreeter::Begin {
+            attempt: 1,
+            user: "älice".into(),
+            session: session("x11:plasma"),
+            clean: true,
+        });
+        let mut remembered = State::default();
+        remembered.remember("älice", Some(&session("mango")));
+        there_and_back(&ToGreeter::Hello { version: VERSION, remembered });
         there_and_back(&ToGreeter::Failed { reason: "no".into(), log: vec!["a".into(), String::new()] });
         there_and_back(&Prompt::Denied { retry_after_ms: 2000 });
         there_and_back(&Answer(Zeroizing::new("pass word".to_owned()).into()));
         there_and_back(&ToWorker::Start { version: VERSION, job: Job::Greeter { vt: 1 } });
         there_and_back(&FromWorker::Ended { how: "exit status 0".into() });
+        let running = Some(Running { id: "c2".into(), vt: 3 });
+        there_and_back(&FromWorker::Accepted { user: "älice".into(), session: session("mango"), running });
     }
 
     #[test]
@@ -250,10 +257,10 @@ mod tests {
         for id in ["", "../mango", "a/b", ".hidden", "new\nline", &"a".repeat(200)] {
             assert!(SessionId::try_from(id.to_owned()).is_err(), "{id:?}");
             // What a greeter that was taken over could send.
-            let bytes = encode(&(1u8, 1u32, "alice", id), &mut buffer).unwrap();
+            let bytes = encode(&(1u8, 1u32, "alice", id, false), &mut buffer).unwrap();
             assert_eq!(decode::<FromGreeter>(bytes), Err(Malformed), "{id:?}");
         }
-        let bytes = encode(&(1u8, 1u32, "alice", "mango"), &mut buffer).unwrap();
+        let bytes = encode(&(1u8, 1u32, "alice", "mango", false), &mut buffer).unwrap();
         assert!(decode::<FromGreeter>(bytes).is_ok());
     }
 

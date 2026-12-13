@@ -1,0 +1,39 @@
+# A workspace of its own: fuzzing needs a nightly compiler, and the rest of
+# Mrrp does not. README.md says how to run the targets.
+[workspace]
+
+[package]
+name = "mrrp-fuzz"
+description = "Fuzz targets for what Mrrp reads from files and from its other processes"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+mrrp-core = { path = "../crates/mrrp-core" }
+
+[[bin]]
+name = "config"
+path = "targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session_file"
+path = "targets/session_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "messages"
+path = "targets/messages.rs"
+test = false
+doc = false
+bench = false
