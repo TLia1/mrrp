@@ -132,12 +132,13 @@ Who is listed on the login screen. This is only about the list: any name can be 
 | `list` | `"auto"` | `"auto"` lists up to 7 users and otherwise nobody, `"always"` lists all, and with `"never"` the name has to be typed |
 | `remember` | `true` | Selects the last user, and each user's last session |
 | `allow_root` | `false` | Whether root may log in here |
+| `beside_password` | `[]` | What works at the same time as the password. `["fingerprint"]` needs `fprintd` and a finger enrolled with `fprintd-enroll`, and uses `/etc/pam.d/mrrp-fingerprint`. A finger opens no keyring. See [Authentication](design/authentication.md#several-methods-at-once) |
 
 ### sessions
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `default` | `"@last"` | The session that is selected: `"@last"` is the one the user had last, or an id such as `"mango"`. The id is the name of its file in `/usr/share/wayland-sessions`, without `.desktop` |
+| `default` | `"@last"` | The session that is selected: `"@last"` is the one the user had last, or an id such as `"mango"`. The id is the name of its file in `/usr/share/wayland-sessions`, without `.desktop`. One in `/usr/share/xsessions` has `x11:` in front: `"x11:plasmax11"` |
 | `hide` | `[]` | Sessions that are not offered, by their ids |
 | `environment` | `"login-shell"` | Where the session's variables come from: see below |
 | `reuse` | `true` | Logging in again returns to the session that is running. `false` starts another one, which most desktops do not support |
@@ -179,7 +180,7 @@ It must be a regular file, not a link, of at most 4 MiB. The login screen reads 
 | `/etc/mrrp/themes/<name>/` | Your own themes; they win over packaged ones | You |
 | `/usr/share/mrrp/themes/<name>/` | Packaged themes | Packages |
 | `/usr/lib/mrrp/mrrp.toml` | Every key with its default and a comment, to read and copy from | The Mrrp package |
-| `/etc/pam.d/mrrp`, `mrrp-greeter`, `mrrp-autologin` | [PAM stacks](design/authentication.md#pam-files) | The package, the administrator |
+| `/etc/pam.d/mrrp`, `mrrp-greeter`, `mrrp-autologin`, `mrrp-fingerprint` | [PAM stacks](design/authentication.md#pam-files) | The package, the administrator |
 | `/var/lib/mrrp/` | [Last user and session](design/state-and-control.md#state), avatars set with `mrrp avatar` | `mrrpd`, as root |
 | `/var/cache/mrrp/` | Wallpapers scaled to each monitor | The greeter only; root never opens it |
 | `/run/mrrp/` | [Control socket](design/state-and-control.md#control-socket), last crash report, a note that autologin has had its turn | `mrrpd`, as root |

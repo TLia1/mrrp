@@ -1,0 +1,8 @@
+# What starts a session has to be a program that a user's domain can begin
+# with. Files in /usr/lib are not, unless somebody says so.
+/usr/lib/mrrp/mrrp-.*	--	gen_context(system_u:object_r:bin_t,s0)
+/usr/lib/mrrp/mrrpd	--	gen_context(system_u:object_r:xdm_exec_t,s0)
+
+/var/cache/mrrp(/.*)?		gen_context(system_u:object_r:xdm_var_lib_t,s0)
+/var/lib/mrrp(/.*)?		gen_context(system_u:object_r:xdm_var_lib_t,s0)
+/run/mrrp(/.*)?			gen_context(system_u:object_r:xdm_var_run_t,s0)

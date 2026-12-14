@@ -4,12 +4,17 @@
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use mrrp_core::config::{Place, Problem, Renderer, Severity, THEMES, ThemeFile, is_theme_name};
+use mrrp_core::session::Locale;
 use slint_interpreter::{Compiler, ComponentDefinition, Diagnostic, DiagnosticLevel};
+
+use crate::words::{self, Words};
 
 /// What `import ... from "@mrrp"` and `"@mrrp-widgets"` find.
 const INTERFACE: &str = include_str!("../ui/mrrp.slint");
@@ -51,6 +56,8 @@ pub struct Source {
     file: ThemeFile,
     /// What is wrong with `theme.toml`.
     problems: Vec<Problem>,
+    /// The language of all that it says. Without one, nothing is translated.
+    words: Rc<Words>,
 }
 
 impl Source {
@@ -58,7 +65,7 @@ impl Source {
     pub fn built_in() -> Self {
         let folder = PathBuf::from(BUILT_IN_FOLDER);
         let (file, problems) = ThemeFile::read(&folder.join("theme.toml"), BUILT_IN_FILE);
-        Self { name: DEFAULT.to_owned(), folder, file, problems }
+        Self { name: DEFAULT.to_owned(), folder, file, problems, words: Rc::default() }
     }
 
     /// The theme of this name. Without a folder, the default one is the one
@@ -89,7 +96,18 @@ impl Source {
     pub fn at(folder: &Path) -> Self {
         let (file, problems) = ThemeFile::load(folder);
         let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
-        Self { name, folder: folder.to_owned(), file, problems }
+        Self { name, folder: folder.to_owned(), file, problems, words: Rc::default() }
+    }
+
+    /// The same theme in another language, as far as there are translations.
+    pub fn speaking(mut self, locale: &Locale) -> Self {
+        self.words = Rc::new(Words::find(locale, self.folder()));
+        self
+    }
+
+    /// The translations that it has, and Mrrp's own.
+    pub fn words(&self) -> Rc<Words> {
+        self.words.clone()
     }
 
     pub fn name(&self) -> &str {
@@ -138,9 +156,20 @@ impl Source {
         let ours = |name: &str| Path::new(BUILT_IN_FOLDER).join(name);
         let libraries = [("mrrp", "mrrp.slint"), ("mrrp-widgets", "widgets.slint")];
         compiler.set_library_paths(HashMap::from(libraries.map(|(name, file)| (name.to_owned(), ours(file)))));
-        compiler.set_file_loader(|path| {
-            let text = if path.starts_with(BUILT_IN_FOLDER) { built_in_file(path) } else { None };
-            Box::pin(std::future::ready(text.map(|text| Ok(text.to_owned()))))
+        let words = self.words();
+        compiler.set_file_loader(move |path| {
+            let text = match built_in_file(path) {
+                Some(text) if path.starts_with(BUILT_IN_FOLDER) => Some(Ok(text.to_owned())),
+                _ if path.extension().is_some_and(|extension| extension == "slint") => match fs::read_to_string(path) {
+                    Ok(text) => Some(Ok(text)),
+                    // Slint looks in other places too, and has its own words
+                    // for a file that is nowhere.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => Some(Err(e)),
+                },
+                _ => None,
+            };
+            Box::pin(std::future::ready(text.map(|text| text.map(|text| words.in_source(&text)))))
         });
         // To inherit from the theme's component would hide its options.
         let root = format!("export {{ {COMPONENT} }} from \"{entry}\";\nexport {{ Mrrp }} from \"@mrrp\";\n");
@@ -148,6 +177,7 @@ impl Source {
         let result = at_once(compiler.build_from_source(root, root_file.clone()))
             .ok_or_else(|| broken("the compiler waits for something".to_owned()))?;
         let mut problems: Vec<Problem> = result.diagnostics().filter_map(|d| self.problem(&d, &root_file)).collect();
+        problems.extend_from_slice(self.words.problems());
         // The first one is why there are others.
         if problems.iter().any(|problem| problem.severity == Severity::Error) {
             problems.sort_by_key(|problem| problem.severity != Severity::Error);
@@ -203,6 +233,7 @@ impl Source {
             let file = self.path("theme.toml");
             problems.push(Problem { file, place: None, severity: Severity::Warning, message });
         }
+        problems.extend(self.folder().map(words::problems_in).unwrap_or_default());
         for file in self.files() {
             let text = fs::read_to_string(&file).unwrap_or_default();
             problems.extend(not_drawn(&text).map(|(place, name, instead)| Problem {

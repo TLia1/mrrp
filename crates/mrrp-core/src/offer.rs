@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::config::{Config, DefaultSession, UserList};
-use crate::session::{Kind, Session, SessionId};
+use crate::session::{Session, SessionId};
 use crate::state::State;
 
 /// Someone who may want to log in.
@@ -37,8 +37,7 @@ impl Offer {
             DefaultSession::This(id) => Some(id.clone()),
         };
         // One that is hidden, and named all the same, is meant to be there.
-        let is_default =
-            |session: &Session| Some(&session.id) == default.as_ref() && session.id.kind() == Kind::Wayland;
+        let is_default = |session: &Session| Some(&session.id) == default.as_ref();
         let sessions =
             installed.into_iter().filter(|session| config.sessions.includes(session) || is_default(session)).collect();
         let preselected = match &people[..] {
@@ -102,7 +101,7 @@ mod tests {
         assert_eq!(chosen(&offer, "alice"), "sway");
         assert_eq!(chosen(&offer, "bob"), "mango");
         assert_eq!(chosen(&offer, "carol"), "mango");
-        assert_eq!(offer.sessions.len(), 2);
+        assert_eq!(offer.sessions.len(), 3);
     }
 
     #[test]
@@ -110,11 +109,11 @@ mod tests {
         let mut config = Config::default();
         config.sessions.default = DefaultSession::This(id("hidden"));
         assert_eq!(chosen(&offer(&config, &[]), "alice"), "hidden");
-        // This one cannot be started yet, and that one is not installed.
-        for useless in ["x11:plasma", "gone"] {
-            config.sessions.default = DefaultSession::This(id(useless));
-            assert_eq!(chosen(&offer(&config, &[]), "alice"), "sway");
-        }
+        config.sessions.default = DefaultSession::This(id("x11:plasma"));
+        assert_eq!(chosen(&offer(&config, &[]), "alice"), "x11:plasma");
+        // This one is not installed.
+        config.sessions.default = DefaultSession::This(id("gone"));
+        assert_eq!(chosen(&offer(&config, &[]), "alice"), "sway");
     }
 
     #[test]

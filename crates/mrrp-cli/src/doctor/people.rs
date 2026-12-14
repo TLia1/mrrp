@@ -5,7 +5,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use mrrp_core::config::{Config, DefaultSession, UserList};
-use mrrp_core::session::{self, Kind, Locale, Session};
+use mrrp_core::session::{self, Locale, Session};
 use mrrp_sys::user::User;
 
 use super::{Finding, list};
@@ -104,11 +104,9 @@ fn judge_sessions(config: &Config, installed: &[Session]) -> Vec<Finding> {
         .collect();
     if !offered.is_empty() {
         findings.push(Finding::good(format!("sessions: {}", list(&offered))));
-    } else if installed.iter().any(|session| session.id.kind() == Kind::X11) {
-        let text = "there are only X11 sessions, which Mrrp cannot start yet";
-        findings.push(Finding::error(text, "Install a Wayland session"));
     } else {
-        findings.push(Finding::error("there is no session to log in to", "Install a desktop with a Wayland session"));
+        let advice = "Install a desktop. One for X11 also needs /usr/bin/Xorg";
+        findings.push(Finding::error("there is no session to log in to", advice));
     }
     findings
 }
@@ -173,8 +171,7 @@ mod tests {
     fn there_has_to_be_a_session() {
         let mut config = Config::default();
         let both = [session("mango"), session("x11:plasma")];
-        assert_eq!(judge_sessions(&config, &both), [Finding::good("sessions: MANGO")]);
-        assert_eq!(judge_sessions(&config, &both[1..])[0].severity, Some(Error));
+        assert_eq!(judge_sessions(&config, &both), [Finding::good("sessions: MANGO and X11:PLASMA")]);
         assert_eq!(judge_sessions(&config, &[])[0].severity, Some(Error));
         config.sessions.default = DefaultSession::This(session("sway").id);
         let findings = judge_sessions(&config, &both);

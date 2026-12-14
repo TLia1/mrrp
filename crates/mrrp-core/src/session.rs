@@ -28,6 +28,10 @@ const DATA_FOLDERS: [&str; 2] = ["/usr/local/share", "/usr/share"];
 /// The longest file that is read. Real ones have a few kilobytes.
 const LONGEST_FILE: u64 = 256 * 1024;
 
+/// The server that every X11 session needs. Some systems have the sessions
+/// without it.
+const X_SERVER: &str = "/usr/bin/Xorg";
+
 /// What the ids of X11 sessions begin with.
 const X11_PREFIX: &str = "x11:";
 
@@ -160,9 +164,12 @@ impl fmt::Display for Unusable {
 impl std::error::Error for Unusable {}
 
 /// Every session that can be started, in the order of their labels, and the
-/// files that should have been one.
+/// files that should have been one. X11 sessions come last, so the first one
+/// is for X11 only if there is no other.
 pub fn installed(locale: &Locale) -> (Vec<Session>, Vec<(PathBuf, Unusable)>) {
-    installed_in(&DATA_FOLDERS.map(Path::new), locale)
+    let (mut sessions, broken) = installed_in(&DATA_FOLDERS.map(Path::new), locale);
+    sessions.retain(|session| session.id.kind() == Kind::Wayland || is_installed(X_SERVER));
+    (sessions, broken)
 }
 
 fn installed_in(folders: &[&Path], locale: &Locale) -> (Vec<Session>, Vec<(PathBuf, Unusable)>) {
@@ -185,13 +192,30 @@ fn installed_in(folders: &[&Path], locale: &Locale) -> (Vec<Session>, Vec<(PathB
             Err(why) => broken.push((path, why)),
         }
     }
-    sessions.sort_by_cached_key(|session| (session.label.to_lowercase(), session.id.clone()));
+    tell_apart(&mut sessions);
+    sessions.sort_by_cached_key(|session| {
+        (session.id.kind() == Kind::X11, session.label.to_lowercase(), session.id.clone())
+    });
     (sessions, broken)
+}
+
+/// Many desktops come in both kinds, and some of them with the same name.
+fn tell_apart(sessions: &mut [Session]) {
+    let (wayland, x11): (Vec<_>, Vec<_>) = sessions.iter_mut().partition(|session| session.id.kind() == Kind::Wayland);
+    for session in x11 {
+        if wayland.iter().any(|other| other.label == session.label) {
+            session.label.push_str(" (X11)");
+        }
+    }
 }
 
 /// Looks one session up.
 pub fn find(id: &SessionId) -> Result<Session, Unusable> {
-    find_in(&DATA_FOLDERS.map(Path::new), id)
+    let session = find_in(&DATA_FOLDERS.map(Path::new), id)?;
+    if id.kind() == Kind::X11 && !is_installed(X_SERVER) {
+        return Err(Unusable::NotInstalled(X_SERVER.to_owned()));
+    }
+    Ok(session)
 }
 
 fn find_in(folders: &[&Path], id: &SessionId) -> Result<Session, Unusable> {
@@ -381,8 +405,7 @@ impl Locale {
     /// What the system's is called for one purpose, such as `LC_TIME`:
     /// `fr_FR.UTF-8`. None if nobody has set any.
     pub fn name_for(category: &str) -> Option<String> {
-        let text = fs::read_to_string("/etc/locale.conf").unwrap_or_default();
-        Self::name_in(&text, category).map(str::to_owned)
+        Self::name_in(&etc::read(&etc::LOCALE, &[category, "LANG"]), category).map(str::to_owned)
     }
 
     fn name_in<'a>(text: &'a str, category: &str) -> Option<&'a str> {
@@ -390,7 +413,7 @@ impl Locale {
     }
 
     /// From `fr_FR.UTF-8` or `sr_RS@latin`.
-    fn from_name(name: &str) -> Self {
+    pub fn from_name(name: &str) -> Self {
         let (rest, modifier) = name.split_once('@').map_or((name, None), |(rest, modifier)| (rest, Some(modifier)));
         let rest = rest.split('.').next().unwrap_or_default();
         let language = rest.split('_').next().unwrap_or_default();
@@ -403,6 +426,12 @@ impl Locale {
             tags.push(base.to_owned());
         }
         Self { tags }
+    }
+
+    /// The names that a translation may have, such as `fr_FR` and then `fr`.
+    /// None if the texts are to stay as they are.
+    pub fn tags(&self) -> &[String] {
+        &self.tags
     }
 
     /// None if it is the wrong language. A text without one fits least.
@@ -577,7 +606,7 @@ mod tests {
         let folders = [local.as_path(), system.as_path()];
         let (sessions, broken) = installed_in(&folders, &Locale::default());
         let found: Vec<_> = sessions.iter().map(|s| (s.id.as_str(), s.label.as_str(), s.listed)).collect();
-        assert_eq!(found, [("x11:b", "b", true), ("b", "Local", false)]);
+        assert_eq!(found, [("b", "Local", false), ("x11:b", "b", true)]);
         assert_eq!(broken.len(), 1);
         assert!(broken[0].0.ends_with("broken.desktop"));
 
@@ -588,6 +617,22 @@ mod tests {
         assert_eq!(find_in(&folders, &id("absent")), Err(Unusable::NotInstalled("mrrp-no-such-program".into())));
         assert_eq!(find_in(&folders, &id("nowhere")), Err(Unusable::Missing));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_same_name_twice_is_told_apart() {
+        let session = |id_: &str, label: &str| Session {
+            id: id(id_),
+            label: label.to_owned(),
+            program: "a".to_owned(),
+            args: Vec::new(),
+            desktop_names: Vec::new(),
+            listed: true,
+        };
+        let mut sessions =
+            [session("xfce", "Xfce"), session("x11:xfce", "Xfce"), session("x11:i3", "i3"), session("sway", "Sway")];
+        tell_apart(&mut sessions);
+        assert_eq!(sessions.map(|session| session.label), ["Xfce", "Xfce (X11)", "i3", "Sway"]);
     }
 
     proptest::proptest! {

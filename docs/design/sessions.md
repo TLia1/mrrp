@@ -10,7 +10,8 @@ Mrrp lists sessions from the same `.desktop` files as every display manager, and
 - A session's id is its file name without `.desktop`. X11 sessions get the prefix `x11:`, so `plasma` and `x11:plasma` can coexist.
 - The keys used are `Name` (in the system's language), `Exec`, `TryExec`, `DesktopNames`, `Hidden` and `NoDisplay`. A session whose `TryExec` is missing is left out.
 - `Exec` is split with the quoting rules of the Desktop Entry specification, and field codes such as `%U` are dropped. The command never goes through a shell.
-- A session with `NoDisplay=true` is not offered, but `sessions.default` may name it. X11 sessions are not offered before [M8](../development/milestones.md#m8--hardening-and-10).
+- A session with `NoDisplay=true` is not offered, but `sessions.default` may name it.
+- X11 sessions come last in the list, so nobody who has never chosen gets one while there is another. They are left out if `/usr/bin/Xorg` is not installed. One with the same `Name` as a Wayland session gets `(X11)` behind it.
 
 The greeter sends only the id. The worker reads the file again, as root, from folders only root can write.
 
@@ -110,4 +111,23 @@ logind may go on listing the session as `closing`. That is not Mrrp's doing: `gn
 
 ### X11 sessions
 
-X11 is needed only for the session itself. `mrrp-exec` starts a rootless Xorg as the user on the session's VT, with `-displayfd` to learn the display number, then the window manager. When that exits, it stops the server. The worker sees one process and needs no X11 code.
+X11 is needed only for the session itself. For one, the worker starts `mrrp-exec x11`, which stays for as long as the session lasts:
+
+1. It writes a new key to `$XDG_RUNTIME_DIR/mrrp-xauthority-N`, where N is the VT. Without a key, every local user could read the keyboard.
+2. It starts `/usr/bin/Xorg` as the user, on the session's VT, and learns the display's number through `-displayfd`. The server has 30 seconds.
+3. It runs `mrrp-exec` once more, now with `DISPLAY` and `XAUTHORITY`, which goes through the login shell as [for any session](#the-sessions-environment).
+4. That reads what other login screens read for X11: the scripts in `/etc/X11/xinit/xinitrc.d`, `/etc/xprofile`, `~/.xprofile` and the two `Xresources` files. On Debian, `/etc/X11/Xsession` does all of it in its own way.
+5. When the desktop ends, it ends the server, and the other way round. The server goes last, and is killed if that takes more than 5 seconds.
+
+| Option | Why |
+| --- | --- |
+| `-keeptty` | logind gives the server its devices only with it |
+| `-novtswitch` | Which VT is in front is the daemon's business |
+| `-noreset` | The first clients, such as `xrdb`, end before the desktop starts, and the server would start over |
+| `-background none` | The login screen stays until the desktop draws, if the server can copy it. It cannot without a graphics card that draws by itself, so in the VM the screen is black for that moment |
+
+The server's own messages go to the journal as `mrrp-session`, and its log is in `~/.local/share/xorg`.
+
+Two things in the worker know about X11. logind is told that the type is `x11`, and standard input is the session's VT instead of `/dev/null`: many distributions have a script in front of Xorg that lets only people at the console in, and that is how it tells. The server runs as the user unless that script decides that an old driver needs root.
+
+A login screen in `greeter.command` that asks for a session of the type `x11` has to start a server itself, for example with `startx`, as it does with greetd.

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "tests/vm/init", "tests/vm/scenarios", "xtask"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -34,9 +34,11 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["wayland
 toml = { version = "1.2.3", default-features = false, features = ["parse", "std"] }
 udev = "0.9.3"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-csd-adwaita", "wayland-dlopen", "x11"] }
+x11rb = { version = "0.13.2", default-features = false }
 xcursor = "0.3.12"
 xkbcommon = { version = "0.9.0", default-features = false }
 zeroize = "1.9.2"
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

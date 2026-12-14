@@ -1,0 +1,16 @@
+#%PAM-1.0
+# Logs a user in with a finger instead of the password, if mrrp.toml says
+#   [users]
+#   beside_password = ["fingerprint"]
+# It needs fprintd, and a finger that the user has shown it: fprintd-enroll.
+# A finger opens no keyring, because only the password can.
+auth        required    pam_shells.so
+auth        requisite   pam_nologin.so
+auth        requisite   pam_faillock.so preauth
+auth        required    pam_env.so
+# Never with a `-` in front: without the module, anybody would get in.
+auth        required    pam_fprintd.so
+account     include     system-login
+# Whoever has to change the password types the old one first.
+password    required    pam_deny.so
+session     include     system-login

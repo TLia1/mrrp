@@ -1,0 +1,127 @@
+.TH MRRPD 8 "" Mrrp "Mrrp Manual"
+.SH NAME
+mrrpd \- the daemon of the Mrrp display manager
+.SH SYNOPSIS
+.B /usr/lib/mrrp/mrrpd
+.RB [ \-\-vt
+.IR N ]
+.RB [ \-\-text ]
+.PP
+.I mrrp.service
+.SH DESCRIPTION
+.B mrrpd
+shows the login screen on VT 1, checks passwords with PAM, starts the desktop on a VT of its own, and brings the login screen back when it ends.
+systemd starts it as
+.IR mrrp.service ,
+which is also
+.IR display\-manager.service .
+.PP
+It is a small program that starts others for most of this:
+.TP
+.B mrrpd worker
+One for each login. It speaks with PAM and looks after the session until it ends.
+.TP
+.B mrrp\-greeter
+The login screen, as the user
+.B mrrp
+and in a sandbox.
+.TP
+.B mrrp\-exec
+Reads what the user's shell sets, as the user, and becomes the desktop.
+.TP
+.B mrrp\-greetd
+Lets a login screen work that was written for greetd.
+.TP
+.B mrrp\-dbus
+Answers to
+.I org.freedesktop.DisplayManager
+on the system bus, for the "Switch user" of a desktop. The bus starts it when somebody asks.
+.SH OPTIONS
+.TP
+.BI \-\-vt " N"
+Show the login screen on another VT, next to another display manager.
+VT 1 and the boot splash are left alone.
+.TP
+.B \-\-text
+Show the text login screen, which needs no graphics card.
+.SH SIGNALS
+.TP
+.B SIGHUP
+Read the configuration again.
+It counts from the next login screen on.
+.TP
+.B SIGTERM
+End the daemon and the login screen.
+Sessions go on, and the next daemon finds them again.
+.SH KEYS
+These work on every login screen, whatever the theme does with the keyboard.
+.TP
+.B Super+Space
+The next keyboard layout.
+.TP
+.B Ctrl+Alt+F1 \fRto\fB F12
+Another VT. The first one is the login screen.
+.TP
+.B Ctrl+Alt+Backspace
+The default theme, for one login.
+.SH IF SOMETHING DOES NOT WORK
+A login screen that crashes or hangs is replaced by one with the default theme, and that by the text login screen.
+If
+.B mrrpd
+itself fails five times in 30 s, systemd starts a text login on tty1.
+Adding
+.B systemd.unit=multi\-user.target
+to the kernel command line boots without any display manager.
+.PP
+.B mrrp doctor
+looks for what is missing, and this shows what Mrrp has written:
+.PP
+.RS
+.nf
+journalctl \-\-boot \-\-identifier=mrrpd \-\-identifier=mrrp\-greeter
+.fi
+.RE
+.SH FILES
+.TP
+.I /etc/mrrp/mrrp.toml\fR, \fI/etc/mrrp/conf.d/*.toml
+The configuration: see
+.BR mrrp.toml (5).
+.TP
+.I /etc/mrrp/themes\fR, \fI/usr/share/mrrp/themes
+Themes: see
+.BR mrrp\-theme (5).
+.TP
+.I /etc/pam.d/mrrp
+The PAM rules for a login with a password.
+.TP
+.I /etc/pam.d/mrrp\-autologin
+Those for the user in
+.BR [autologin] ,
+without one.
+.TP
+.I /etc/pam.d/mrrp\-fingerprint
+Those for
+.BR "users.beside_password = [\(dqfingerprint\(dq]" .
+.TP
+.I /etc/pam.d/mrrp\-greeter
+Those for the login screen itself.
+.TP
+.I /var/lib/mrrp/state.toml
+The last user, and each user's last session.
+.TP
+.I /var/lib/mrrp/avatars
+Pictures of users. The file has the user's name.
+.TP
+.I /var/cache/mrrp
+Pictures of themes, prepared for each monitor. They can be deleted.
+.TP
+.I /run/mrrp
+The socket for
+.BR mrrp (1),
+and a note that the autologin of this boot has been.
+.SH SEE ALSO
+.BR mrrp (1),
+.BR mrrp.toml (5),
+.BR pam (8),
+.BR systemd\-logind.service (8),
+.BR loginctl (1)

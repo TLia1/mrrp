@@ -5,11 +5,12 @@
 //! out.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use mrrp_core::message::{Prompt, ToGreeter, Zeroizing};
 use mrrp_core::offer::Offer;
 use mrrp_core::session::{Kind, SessionId};
-use mrrp_theme::{Choices, Phase, Picture, Request, Session, User, View};
+use mrrp_theme::{Choices, Phase, Picture, Request, Session, User, View, Words};
 
 /// PAM takes answers of up to 511 bytes.
 const LONGEST_ANSWER: usize = 511;
@@ -66,6 +67,7 @@ enum Stage {
 /// The conversation of one login screen.
 #[derive(Debug)]
 pub struct Login {
+    words: Rc<Words>,
     offer: Offer,
     entries: Vec<Entry>,
     choices: Choices,
@@ -80,6 +82,9 @@ pub struct Login {
     prompt: String,
     secret: bool,
     message: String,
+    /// What could be done instead of answering, such as touching a reader.
+    /// Shown while there is no message.
+    hint: String,
     /// The message is bad news. It stays until the next answer.
     failed: bool,
     /// The worker has explained itself, so "wrong password" would mislead.
@@ -92,7 +97,7 @@ pub struct Login {
 
 impl Login {
     /// `others` is whether people may log in whom the list leaves out.
-    pub fn new(offer: Offer, others: bool, mut avatars: HashMap<String, Picture>) -> Self {
+    pub fn new(offer: Offer, others: bool, mut avatars: HashMap<String, Picture>, words: Rc<Words>) -> Self {
         let mut entry = |name: &str, label: &str| {
             let avatar = avatars.remove(name);
             Entry { name: Some(name.to_owned()), label: label.to_owned(), avatar }
@@ -107,11 +112,13 @@ impl Login {
             entries.extend(offer.preselected.iter().map(|name| entry(name, name)));
         }
         if nobody_is_listed || others {
-            entries.push(Entry { name: None, label: "Other…".to_owned(), avatar: None });
+            entries.push(Entry { name: None, label: words.text("Other…"), avatar: None });
         }
         let is_preselected = |entry: &Entry| entry.name.is_some() && entry.name == offer.preselected;
         let user = entries.iter().position(is_preselected).unwrap_or(0);
+        let prompt = words.text(PASSWORD);
         Self {
+            words,
             offer,
             entries,
             choices: Choices { user, session: 0, clean: false },
@@ -119,9 +126,10 @@ impl Login {
             typed: None,
             attempt: 0,
             ahead: None,
-            prompt: PASSWORD.to_owned(),
+            prompt,
             secret: true,
             message: String::new(),
+            hint: String::new(),
             failed: false,
             explained: false,
             can_start_clean: false,
@@ -200,7 +208,7 @@ impl Login {
         self.choices = Choices { user, session: session.unwrap_or(0), clean: false };
         if self.offer.sessions.is_empty() {
             self.stage = Stage::Idle;
-            self.fail(NO_SESSION.to_owned());
+            self.fail(self.words.text(NO_SESSION));
         } else if self.user().is_some() {
             self.begin();
         } else {
@@ -212,7 +220,7 @@ impl Login {
         self.hang_up();
         self.ahead = None;
         self.stage = Stage::Name;
-        "Name".clone_into(&mut self.prompt);
+        self.prompt = self.words.text("Name");
         self.secret = false;
     }
 
@@ -227,7 +235,7 @@ impl Login {
 
     fn submit(&mut self, answer: Zeroizing<String>) {
         if answer.len() > LONGEST_ANSWER {
-            return self.fail("That is too long.".to_owned());
+            return self.fail(self.words.text("That is too long."));
         }
         match self.stage {
             Stage::Idle | Stage::Autologin | Stage::Leaving(_) => {}
@@ -281,18 +289,25 @@ impl Login {
         self.attempt = self.attempt.wrapping_add(1);
         self.stage = Stage::Begun;
         self.explained = false;
-        PASSWORD.clone_into(&mut self.prompt);
+        self.prompt = self.words.text(PASSWORD);
         self.secret = true;
         self.steps.push(Step::Begin { attempt: self.attempt, user, session, clean });
     }
 
     fn hang_up(&mut self) {
+        self.hint.clear();
         self.steps.push(Step::HangUp);
     }
 
     /// Whether the worker that comes with this attempt is the right one.
     pub fn expects(&self, attempt: u32) -> bool {
         self.stage == Stage::Begun && attempt == self.attempt
+    }
+
+    /// The same for one that tries another method. It may come late, and
+    /// again.
+    pub fn expects_beside(&self, attempt: u32) -> bool {
+        matches!(self.stage, Stage::Begun | Stage::Asked | Stage::Checking) && attempt == self.attempt
     }
 
     pub fn daemon(&mut self, message: ToGreeter) {
@@ -303,7 +318,7 @@ impl Login {
                 self.stage = Stage::Leaving(vt);
                 let known = self.offer.sessions.iter().find(|known| known.id.as_str() == session);
                 let label = known.map_or(&session, |known| &known.label);
-                self.message = format!("Starting {label}…");
+                self.message = self.words.with("Starting {}…", &[label]);
                 self.failed = false;
                 self.steps.push(Step::SayGoodbye);
             }
@@ -314,13 +329,14 @@ impl Login {
                     self.choices.user = index;
                 }
                 self.stage = Stage::Autologin;
-                self.message = format!("Logging {user} in. Esc stops it.");
+                self.message = self.words.with("Logging {} in. Esc stops it.", &[&user]);
                 self.failed = false;
             }
             ToGreeter::Failed { reason, log } => self.on_failed(&reason, &log),
             ToGreeter::LoggedIn(users) => self.logged_in = users,
             ToGreeter::Hello { .. }
             | ToGreeter::Conversation { .. }
+            | ToGreeter::Beside { .. }
             | ToGreeter::Exit
             | ToGreeter::Ping
             | ToGreeter::Notice(_) => {}
@@ -341,7 +357,9 @@ impl Login {
             self.ask_name();
         }
         self.can_start_clean = session_failed;
-        let lines: Vec<String> = std::iter::once(reason).chain(log.iter().map(String::as_str)).map(printable).collect();
+        let reason = self.words.message(reason);
+        let lines: Vec<String> =
+            std::iter::once(reason.as_str()).chain(log.iter().map(String::as_str)).map(printable).collect();
         self.fail(lines.join("\n"));
     }
 
@@ -364,12 +382,12 @@ impl Login {
                 self.ask(&text, false);
             }
             Prompt::Info(text) => {
-                self.message = printable(&text);
+                self.message = self.words.message(&printable(&text));
                 self.failed = false;
             }
             Prompt::Error(text) => {
                 self.explained = true;
-                self.fail(printable(&text));
+                self.fail(self.words.message(&printable(&text)));
             }
             Prompt::Denied { .. } => {
                 let explained = self.explained;
@@ -377,7 +395,7 @@ impl Login {
                 self.begin();
                 // Whoever has corrected themselves already needs no telling.
                 if !explained && self.ahead.is_none() {
-                    self.fail("Wrong name or password.".to_owned());
+                    self.fail(self.words.text("Wrong name or password."));
                 }
             }
             // Only for a login screen that has not said what it wants.
@@ -385,10 +403,25 @@ impl Login {
         }
     }
 
+    /// From a worker that tries another method. Nobody can answer it here: if
+    /// it is content, the daemon says so.
+    pub fn beside(&mut self, prompt: Prompt) {
+        match prompt {
+            Prompt::Info(text) => self.hint = printable(&text),
+            Prompt::Error(text) => self.fail(printable(&text)),
+            Prompt::Denied { .. } | Prompt::Secret(_) | Prompt::Visible(_) | Prompt::Program => {}
+        }
+    }
+
+    /// What it wanted is of no use any more.
+    pub fn beside_is_gone(&mut self) {
+        self.hint.clear();
+    }
+
     fn ask(&mut self, text: &str, secret: bool) {
         self.stage = Stage::Asked;
         self.secret = secret;
-        self.prompt = printable(text.trim_end().trim_end_matches(':'));
+        self.prompt = self.words.message(&printable(text.trim_end().trim_end_matches(':')));
     }
 
     // What there is to see
@@ -412,7 +445,7 @@ impl Login {
         };
         view.prompt.clone_from(&self.prompt);
         view.prompt_secret = self.secret;
-        view.message.clone_from(&self.message);
+        view.message.clone_from(if self.message.is_empty() { &self.hint } else { &self.message });
         view.can_start_clean = self.can_start_clean;
     }
 
@@ -447,7 +480,7 @@ mod tests {
 
     use mrrp_core::config::Config;
     use mrrp_core::offer::Person;
-    use mrrp_core::session::Session as Installed;
+    use mrrp_core::session::{Locale, Session as Installed};
     use mrrp_core::state::State;
 
     use super::*;
@@ -477,7 +510,7 @@ mod tests {
 
     /// Remembers bob as the last user, and sway as alice's last session.
     fn login() -> Login {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango", "sway"]), false, HashMap::new());
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango", "sway"]), false, HashMap::new(), Rc::default());
         login.start();
         login
     }
@@ -534,6 +567,35 @@ mod tests {
     }
 
     #[test]
+    fn it_speaks_the_language_of_the_system() {
+        let words = Rc::new(Words::find(&Locale::from_name("fr_FR.UTF-8"), None));
+        let mut login = Login::new(offer(&["alice"], &["mango"]), true, HashMap::new(), words);
+        login.start();
+        assert_eq!(
+            (view(&login).prompt.as_str(), view(&login).users[1].label.as_str()),
+            ("Mot de passe", "Autre utilisateur…")
+        );
+        ask(&mut login);
+        assert_eq!(view(&login).prompt, "Mot de passe");
+        login.prompt(DENIED);
+        assert_eq!(phase(&login).1, "Nom ou mot de passe incorrect.");
+        login.prompt(Prompt::Error("root cannot log in here".to_owned()));
+        assert_eq!(phase(&login).1, "root ne peut pas se connecter ici");
+        // Nobody has translated what comes from elsewhere.
+        login.prompt(Prompt::Secret("Verification code: ".to_owned()));
+        assert_eq!(view(&login).prompt, "Verification code");
+        let reason = "The session has shown nothing for 30 s. It is still running. Log in again to return to it.";
+        login.daemon(ToGreeter::Failed { reason: reason.to_owned(), log: vec!["no GPU".to_owned()] });
+        let said = phase(&login).1;
+        assert!(
+            said.starts_with("La session n’a rien affiché depuis 30 s. ") && said.ends_with("revenir.\nno GPU"),
+            "{said}"
+        );
+        login.daemon(ToGreeter::Starting { session: "mango".to_owned(), vt: 2 });
+        assert_eq!(phase(&login).1, "Démarrage de MANGO…");
+    }
+
+    #[test]
     fn a_wrong_password_is_asked_for_again() {
         let mut login = login();
         ask(&mut login);
@@ -559,6 +621,32 @@ mod tests {
         assert_eq!(phase(&login), (Phase::Failed, "Your account has expired".to_owned()));
         login.prompt(DENIED);
         assert_eq!(phase(&login).1, "Wrong name or password.");
+    }
+
+    #[test]
+    fn a_fingerprint_reader_only_has_something_to_say() {
+        let mut login = login();
+        assert!(login.expects_beside(1) && !login.expects_beside(2));
+        ask(&mut login);
+        assert!(login.expects_beside(1), "it may be started again");
+        login.beside(Prompt::Info("Touch the reader".to_owned()));
+        assert_eq!(phase(&login), (Phase::Prompt, "Touch the reader".to_owned()));
+        login.beside(Prompt::Error("Another finger".to_owned()));
+        assert_eq!(phase(&login), (Phase::Failed, "Another finger".to_owned()));
+        login.beside(DENIED);
+        assert_eq!(login.steps(), begin(1, "bob", "mango", false), "the password is no longer asked for");
+        // Bad news about the password comes first, and the hint stays.
+        submit(&mut login, "pw");
+        assert_eq!(phase(&login), (Phase::Busy, "Touch the reader".to_owned()));
+        login.beside_is_gone();
+        assert_eq!(phase(&login), (Phase::Busy, String::new()));
+        assert_eq!(login.steps(), answer("pw"));
+        // Whatever it wanted ends with the attempt.
+        login.beside(Prompt::Info("Touch the reader".to_owned()));
+        login.prompt(DENIED);
+        assert_eq!(phase(&login).1, "Wrong name or password.");
+        submit(&mut login, "pw");
+        assert_eq!(phase(&login).1, "");
     }
 
     #[test]
@@ -640,7 +728,7 @@ mod tests {
     #[test]
     fn a_name_can_be_typed() {
         // Nobody is named, and two people have been here.
-        let mut login = Login::new(offer(&["alice"; 20], &["mango", "sway"]), false, HashMap::new());
+        let mut login = Login::new(offer(&["alice"; 20], &["mango", "sway"]), false, HashMap::new(), Rc::default());
         login.start();
         let offered: Vec<String> = view(&login).users.into_iter().map(|user| user.label).collect();
         assert_eq!(offered, ["Other…"; 0]);
@@ -662,7 +750,7 @@ mod tests {
 
     #[test]
     fn those_who_are_not_listed_type_their_name() {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), true, HashMap::new());
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), true, HashMap::new(), Rc::default());
         login.start();
         assert_eq!(view(&login).users.len(), 3);
         login.steps();
@@ -696,7 +784,7 @@ mod tests {
 
     #[test]
     fn what_the_daemon_says_first_comes_before_the_first_attempt() {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new());
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new(), Rc::default());
         login.daemon(ToGreeter::Autologin { user: "alice".to_owned(), splash: true });
         login.start();
         assert_eq!(login.steps(), [Step::HangUp]);
@@ -711,7 +799,7 @@ mod tests {
         assert_eq!(login.steps(), steps);
         assert!(!login.needs_nobody());
 
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new());
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new(), Rc::default());
         login.daemon(ToGreeter::Failed { reason: "It ended.".to_owned(), log: Vec::new() });
         login.start();
         assert_eq!(login.steps(), begin(1, "bob", "mango", false));
@@ -730,7 +818,7 @@ mod tests {
 
     #[test]
     fn without_a_session_there_is_nothing_to_ask() {
-        let mut login = Login::new(offer(&["alice"], &[]), false, HashMap::new());
+        let mut login = Login::new(offer(&["alice"], &[]), false, HashMap::new(), Rc::default());
         login.start();
         submit(&mut login, "pw");
         login.request(Request::Cancel);

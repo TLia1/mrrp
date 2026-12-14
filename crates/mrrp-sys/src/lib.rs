@@ -6,6 +6,8 @@
 
 pub mod channel;
 pub mod clock;
+pub mod control;
+pub mod filter;
 pub mod journal;
 pub mod login_screen;
 pub mod pam;

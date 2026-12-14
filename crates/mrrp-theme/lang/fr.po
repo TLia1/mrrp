@@ -1,0 +1,128 @@
+# Mrrp in French. docs/themes.md, "Translations", says how to add a language.
+msgid ""
+msgstr ""
+"Language: fr\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#. PAM's question, without its colon
+msgid "Password"
+msgstr "Mot de passe"
+
+#. Asks for the name of a user that is not in the list
+msgid "Name"
+msgstr "Nom"
+
+#. In the list of users: somebody who is not in it
+msgid "Other…"
+msgstr "Autre utilisateur…"
+
+msgid "Wrong name or password."
+msgstr "Nom ou mot de passe incorrect."
+
+#. What was typed as a password or name
+msgid "That is too long."
+msgstr "C’est trop long."
+
+msgid "No session is installed. Ctrl+Alt+F3 may have a text login."
+msgstr "Aucune session n’est installée. Ctrl+Alt+F3 mène peut-être à une connexion en mode texte."
+
+#. The name of a session
+msgid "Starting {}…"
+msgstr "Démarrage de {}…"
+
+#. The name of a user, at an automatic login
+msgid "Logging {} in. Esc stops it."
+msgstr "Connexion de {}. Échap l’arrête."
+
+msgid "root cannot log in here"
+msgstr "root ne peut pas se connecter ici"
+
+#. A user, and why not
+msgid "{} was not logged in automatically: {}"
+msgstr "{} n’a pas été connecté automatiquement : {}"
+
+#. Why somebody was not logged in automatically
+msgid "PAM refuses it"
+msgstr "PAM le refuse"
+
+#. Why somebody was not logged in automatically
+msgid "the password has expired"
+msgstr "le mot de passe a expiré"
+
+msgid "There is no room for another session: {}"
+msgstr "Il n’y a pas de place pour une autre session : {}"
+
+msgid "The login process ended unexpectedly: {}"
+msgstr "Le processus de connexion s’est arrêté de façon inattendue : {}"
+
+msgid "The session was not started: {}"
+msgstr "La session n’a pas démarré : {}"
+
+msgid "The session has just ended."
+msgstr "La session vient de se terminer."
+
+msgid "The session has shown nothing for {} s. It is still running."
+msgstr "La session n’a rien affiché depuis {} s. Elle est toujours en cours."
+
+msgid "The session has shown nothing for {} s. It is still running. Log in again to return to it."
+msgstr "La session n’a rien affiché depuis {} s. Elle est toujours en cours. Reconnectez-vous pour y revenir."
+
+msgid "The screen did not change to the new session."
+msgstr "L’écran n’est pas passé à la nouvelle session."
+
+msgid "The screen did not change to the running session."
+msgstr "L’écran n’est pas passé à la session en cours."
+
+#. And why it is
+msgid "This is the default theme: {}."
+msgstr "Ceci est le thème par défaut : {}."
+
+#. Its name, and what is wrong with it
+msgid "The theme {} cannot be used. {}"
+msgstr "Le thème {} est inutilisable. {}"
+
+msgid "Caps Lock is on"
+msgstr "Verr. Maj est activé"
+
+#. The session starts like that
+msgid "Without your shell's settings"
+msgstr "Sans les réglages de votre shell"
+
+#. A button, after a session that has failed
+msgid "Try without your shell's settings"
+msgstr "Essayer sans les réglages de votre shell"
+
+#. A button that was pressed once: "Restart now?"
+msgid "{} now?"
+msgstr "{} maintenant ?"
+
+msgid "Suspend"
+msgstr "Mettre en veille"
+
+msgid "Hibernate"
+msgstr "Hiberner"
+
+msgid "Restart"
+msgstr "Redémarrer"
+
+msgid "Shut down"
+msgstr "Éteindre"
+
+msgid "Signing in…"
+msgstr "Connexion…"
+
+msgid "Sign-in failed. Please try again."
+msgstr "Échec de la connexion. Veuillez réessayer."
+
+msgid "Restart computer?"
+msgstr "Redémarrer l’ordinateur ?"
+
+msgid "Shut down computer?"
+msgstr "Éteindre l’ordinateur ?"
+
+msgid "OK"
+msgstr "OK"
+
+msgid "Cancel"
+msgstr "Annuler"

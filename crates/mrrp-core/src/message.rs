@@ -24,7 +24,7 @@ use serde::Deserialize;
 pub use serde::{Serialize, de::DeserializeOwned};
 pub use zeroize::Zeroizing;
 
-use crate::config::{Environment, PowerAction};
+use crate::config::{Environment, Method, PowerAction};
 use crate::session::SessionId;
 use crate::state::State;
 
@@ -125,6 +125,10 @@ pub enum ToGreeter {
     LoggedIn(Vec<String>),
     /// Why the login screen is not the one that was expected.
     Notice(String),
+    /// Carries the socket to another worker for the same attempt, such as one
+    /// that waits for a finger. It has things to say, and takes no
+    /// [`Answer`].
+    Beside { attempt: u32 },
 }
 
 /// Worker to greeter, on their own socket.
@@ -218,6 +222,8 @@ pub enum Job {
     Greeter { vt: u32, kind: GreeterKind },
     /// Run the user's session without asking for a password.
     Autologin(Login),
+    /// As [`Self::Login`], with another method than the password.
+    Beside { method: Method, login: Login },
 }
 
 /// Which login screen.

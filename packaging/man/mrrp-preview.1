@@ -1,0 +1,101 @@
+.TH MRRP\-PREVIEW 1 "" Mrrp "Mrrp Manual"
+.SH NAME
+mrrp\-preview \- show a theme of the Mrrp login screen in a window
+.SH SYNOPSIS
+.B mrrp\-preview
+.RI [ OPTIONS ]
+.RI [ THEME ]
+.SH DESCRIPTION
+Shows a theme as the login screen would, with the same code, and again whenever one of its files changes.
+.I THEME
+is the name of an installed theme or the folder of one.
+Without it, it is the default theme.
+.PP
+Nobody is logged in: the users and sessions are made up, and any password is right, except for
+.BR wrong .
+What is wrong with the theme is printed in the terminal.
+While it is broken, the window shows what the login screen would: the default theme, and a line that says why.
+.SH OPTIONS
+.TP
+.BR \-o ", " "\-\-option \fINAME\fB=\fIVALUE\fR"
+Set an option of the theme, as
+.B [theme_options]
+in
+.I mrrp.toml
+does.
+May be repeated.
+.TP
+.BI \-\-data " FILE"
+People, sessions and questions to show, as a TOML file.
+.I /usr/share/doc/mrrp\-preview/made\-up.toml
+is an example.
+.TP
+.BI \-\-size " WIDTH" x HEIGHT
+The size of a monitor in pixels.
+The default is 1920x1080.
+.TP
+.BI \-\-scale " SCALE"
+How many pixels are one of the theme's own.
+.TP
+.BI \-\-monitors " MONITORS"
+How many monitors there are.
+.TP
+.BI \-\-language " NAME"
+Show it in another language, such as
+.BR fr ,
+as far as it is translated.
+.TP
+.BI \-\-moment " MOMENT"
+What the login screen is in the middle of:
+.BR idle ,
+.BR busy ,
+.B prompt
+(the default),
+.B starting
+or
+.BR failed .
+.TP
+.B \-\-notice
+Show a notice, as for a broken
+.IR mrrp.toml .
+.TP
+.B \-\-no\-fonts
+Use only the font that is part of Mrrp, as if no other was installed.
+.TP
+.BI \-\-screenshot " FILE"
+Write one picture to this PNG file, without opening a window.
+All animations have ended in it.
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH KEYS
+.TP
+.B F2
+Another size: 1366x768, 1920x1080, 3840x2160.
+.TP
+.B F3
+Another scale: 1, 1.25, 1.5, 2.
+.TP
+.B F4
+One monitor or two.
+.TP
+.B F5
+Load the theme again.
+.TP
+.B F6
+The next moment: idle, busy, prompt, starting, failed.
+.TP
+.B F7
+The next question.
+.TP
+.B F8
+A notice.
+.TP
+.B F9
+Caps Lock.
+.SH SEE ALSO
+.BR mrrp (1),
+.BR mrrp\-theme (5)

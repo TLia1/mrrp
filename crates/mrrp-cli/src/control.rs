@@ -1,16 +1,9 @@
 //! What the daemon can be asked, on its control socket.
 
 use std::fmt::Write;
-use std::path::Path;
-use std::time::{Duration, Instant};
 
-use mrrp_core::control::{Answer, Process, Request, Role, SOCKET, Session, Status};
-use mrrp_sys::channel::{Channel, Received};
-use mrrp_sys::poller::{Interest, Poller};
-use mrrp_sys::socket::Socket;
-
-/// Far longer than the daemon takes for anything.
-const PATIENCE: Duration = Duration::from_secs(5);
+use mrrp_core::control::{Answer, Process, Request, Role, Session, Status};
+use mrrp_sys::control::ask;
 
 /// For requests that are done, and need no more words.
 pub fn tell(request: &Request) -> Result<String, String> {
@@ -18,23 +11,6 @@ pub fn tell(request: &Request) -> Result<String, String> {
         Answer::Done => Ok(String::new()),
         Answer::Refused(why) => Err(why),
         Answer::Status(status) => Ok(describe(&status)),
-    }
-}
-
-fn ask(request: &Request) -> Result<Answer, String> {
-    let answer = || {
-        let channel: Channel<Request, Answer> = Socket::connect(Path::new(SOCKET))?.into();
-        channel.send(request)?;
-        let poller = Poller::new()?;
-        poller.add(&channel, Interest::Read, 0)?;
-        poller.wait(Some(Instant::now() + PATIENCE))?;
-        channel.try_receive()
-    };
-    match answer() {
-        Ok(Received::Message(answer, _)) => Ok(answer),
-        Ok(Received::Nothing) => Err(format!("mrrpd has not answered for {} s", PATIENCE.as_secs())),
-        Ok(Received::Closed) => Err("mrrpd has hung up".to_owned()),
-        Err(e) => Err(format!("mrrpd cannot be reached: {SOCKET}: {e}")),
     }
 }
 

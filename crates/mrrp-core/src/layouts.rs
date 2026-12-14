@@ -6,8 +6,6 @@ use std::fs;
 use crate::config::Layouts;
 use crate::etc;
 
-const CONSOLE_FILE: &str = "/etc/vconsole.conf";
-
 /// systemd's table from the keyboards of the console to those of XKB.
 const CONSOLE_TABLE: &str = "/usr/share/systemd/kbd-model-map";
 
@@ -27,9 +25,8 @@ pub struct Names {
 
 impl Names {
     pub fn find(layouts: &Layouts) -> Self {
-        let console = fs::read_to_string(CONSOLE_FILE).unwrap_or_default();
         let table = || fs::read_to_string(CONSOLE_TABLE).unwrap_or_default();
-        Self::system(&console, table).with(layouts)
+        Self::system(&etc::read(&etc::KEYBOARD, &["XKBLAYOUT", "KEYMAP"]), table).with(layouts)
     }
 
     /// What `localectl` has set. Where it knows only the console's keyboard,

@@ -5,9 +5,10 @@ Mrrp can be tried [in a virtual machine](development/README.md#running-it), then
 - [Trying it on a spare VT](#trying-it-on-a-spare-vt)
 - [Making it the default](#making-it-the-default)
 - [Updating](#updating)
+- [Fedora, Debian and openSUSE](#fedora-debian-and-opensuse)
 - [Going back to SDDM](#going-back-to-sddm)
 
-You need Linux with systemd 254 or later. There is a package for Arch only; other distributions need [PAM files of their own](design/authentication.md#pam-files) first.
+You need Linux with systemd 254 or later. There is a package for Arch only. For others, there are PAM files and [a way to install it without a package](#fedora-debian-and-opensuse), which nobody has tried yet.
 
 All commands are for a copy of this repository, in its folder.
 
@@ -128,6 +129,68 @@ sudo systemctl restart mrrp.service
 ```
 
 Do it soon: a new login screen may not understand the old daemon, and then only the text greeter is left. If the libraries that Mrrp was built with have been replaced by later versions, build the package again. `mrrp doctor` finds both.
+
+## Fedora, Debian and openSUSE
+
+**Nobody has done this yet.** The [PAM files](design/authentication.md#pam-files) for the three have logged users in in the test VM, next to copies of what each distribution has in its shared files, and that is all. Try it in a virtual machine with the real distribution first, and keep a root shell open.
+
+1. Install the [libraries that Mrrp is built with](development/README.md#what-you-need).
+
+2. Build it, and lay it out with the PAM files for `fedora`, `debian` or `opensuse`:
+
+    ```bash
+    cargo xtask dist --for fedora
+    ```
+
+3. Copy it to the system. Nothing there has these names already:
+
+    ```bash
+    sudo cp --recursive --no-preserve=ownership target/dist/mrrp/etc target/dist/mrrp/usr /
+    ```
+
+4. Create Mrrp's users and folders, as a package would:
+
+    ```bash
+    sudo systemd-sysusers mrrp.conf && sudo systemd-tmpfiles --create mrrp.conf && sudo systemctl daemon-reload
+    ```
+
+5. With [SELinux](#selinux), install Mrrp's part of the policy.
+
+6. Go on with [step 3 above](#making-it-the-default). These two decide in another way which display manager starts, so use `enable --force` there: Debian with `/etc/X11/default-display-manager`, and openSUSE with `/etc/sysconfig/displaymanager`.
+
+`mrrp doctor` follows the PAM files through what they include, and says if a module is missing or if systemd is too old for something in them.
+
+### SELinux
+
+Fedora uses it, and so do new installations of openSUSE. A display manager has to run in the domain `xdm_t`, and to start sessions in the domain of the user. The second is what `pam_selinux.so` in the PAM files is for, and the first needs [two files](../packaging/selinux/mrrp.fc) that say what Mrrp's programs are. They need the package `selinux-policy-devel`:
+
+```bash
+install -Dm644 -t target/selinux packaging/selinux/mrrp.te packaging/selinux/mrrp.fc && make -C target/selinux -f /usr/share/selinux/devel/Makefile mrrp.pp
+```
+
+```bash
+sudo semodule --install target/selinux/mrrp.pp
+```
+
+```bash
+sudo restorecon -RFv /usr/lib/mrrp /var/lib/mrrp /var/cache/mrrp /run/mrrp
+```
+
+For the first attempt, `sudo setenforce 0` until the next boot lets everything pass and still writes down what would have been refused. After a login, a logout, a user switch and an unlocked keyring, these three say whether it is right:
+
+```bash
+ps -eo label,user,args | grep -E 'mrrp|xdm_t' | grep -v grep
+```
+
+```bash
+id --context
+```
+
+```bash
+sudo ausearch --message avc --start boot --interpret
+```
+
+The daemon, its workers and the login screen belong in `xdm_t`. `id`, in a terminal of the desktop, must say the same as after a login with another display manager, usually `unconfined_t`. The last one must not name Mrrp.
 
 ## Going back to SDDM
 

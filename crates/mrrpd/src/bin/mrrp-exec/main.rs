@@ -10,8 +10,13 @@
 //!
 //! `mrrp-exec profile` leaves out the second step, and a worker that wants a
 //! clean environment begins with the third.
+//!
+//! For an X11 session it is `mrrp-exec x11` before any of these. That one
+//! starts an X server and then the others inside of it (`x11.rs`).
 
 #![forbid(unsafe_code)]
+
+mod x11;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -19,7 +24,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use mrrp_core::session::{self, SessionId};
+use mrrp_core::session::{self, Kind, SessionId};
 
 /// Reads the files that every user's variables come from, then goes on with
 /// its arguments. Nothing is put into this text, so nothing needs quoting.
@@ -27,19 +32,46 @@ const READ_PROFILE: &str = r#"[ -r /etc/profile ] && . /etc/profile
 [ -r "$HOME/.profile" ] && . "$HOME/.profile"
 exec "$0" "$@""#;
 
+/// What people expect to have been read before an X11 desktop starts: the
+/// files that `startx` and other login screens read. Some of the first tell
+/// systemd and D-Bus which display it is. Debian has a script for all of
+/// this, which takes the whole command as one argument.
+const READ_X_FILES: &str = r#"[ -x /etc/X11/Xsession ] && exec /etc/X11/Xsession "$0 $*"
+for file in /etc/X11/xinit/xinitrc.d/?*; do
+    [ -f "$file" ] && [ -x "$file" ] && . "$file"
+done
+for file in /etc/xprofile "$HOME/.xprofile"; do
+    [ -r "$file" ] && . "$file"
+done
+if command -v xrdb >/dev/null; then
+    for file in /etc/X11/Xresources "$HOME/.Xresources"; do
+        [ -f "$file" ] && xrdb -merge "$file"
+    done
+fi
+unset file
+exec "$0" "$@""#;
+
 /// These read `/etc/profile` by themselves when they are login shells.
 const POSIX_SHELLS: [&str; 8] = ["sh", "bash", "dash", "ash", "ksh", "ksh93", "mksh", "yash"];
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let why = match next(&args) {
+    if let [step, rest @ ..] = &args[..]
+        && step == "x11"
+    {
+        return x11::run(rest).unwrap_or_else(fail);
+    }
+    fail(match next(&args) {
         Ok(mut command) => {
             // Only returns if it fails.
             let error = command.exec();
             format!("{}: {error}", Path::new(command.get_program()).display())
         }
         Err(why) => why,
-    };
+    })
+}
+
+fn fail(why: String) -> ExitCode {
     eprintln!("mrrp-exec: {why}");
     ExitCode::FAILURE
 }
@@ -147,9 +179,20 @@ fn installed_session() -> Result<Command, String> {
     let id = std::env::var(session::VARIABLE).map_err(|_| format!("{} is not set", session::VARIABLE))?;
     let id = SessionId::try_from(id).map_err(|e| e.to_string())?;
     let session = session::find(&id).map_err(|e| format!("{id}: {e}"))?;
-    let mut command = Command::new(session.program);
-    command.args(session.args);
-    Ok(command)
+    Ok(match id.kind() {
+        Kind::Wayland => {
+            let mut command = Command::new(session.program);
+            command.args(session.args);
+            command
+        }
+        Kind::X11 => through_x_files(&session.program, &session.args),
+    })
+}
+
+fn through_x_files(program: &str, args: &[String]) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", READ_X_FILES, program]).args(args);
+    command
 }
 
 #[cfg(test)]
@@ -194,6 +237,17 @@ mod tests {
     fn a_command_is_one_for_sh() {
         let output = through_exec("printf %s\\\\n 'a b' c".into()).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "a b\nc\n");
+    }
+
+    #[test]
+    fn an_x11_desktop_gets_its_arguments_as_they_are() {
+        if Path::new("/etc/X11/Xsession").exists() {
+            eprintln!("this computer has a script that does it differently");
+            return;
+        }
+        let mut command = through_x_files("printf", &["%s\\n".to_owned(), "a b".to_owned(), "$HOME".to_owned()]);
+        let output = command.env("HOME", "/nowhere").env_remove("DISPLAY").output().unwrap();
+        assert!(String::from_utf8(output.stdout).unwrap().ends_with("a b\n$HOME\n"));
     }
 
     #[test]

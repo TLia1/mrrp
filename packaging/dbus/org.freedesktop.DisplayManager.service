@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.freedesktop.DisplayManager
+Exec=/bin/false
+User=mrrp-dbus
+SystemdService=mrrp-dbus.service

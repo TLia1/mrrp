@@ -344,7 +344,7 @@ impl Greeter {
 
     fn daemon_message(&mut self, message: ToGreeter, descriptor: Option<OwnedFd>) -> io::Result<()> {
         match message {
-            ToGreeter::Hello { .. } | ToGreeter::Exit | ToGreeter::LoggedIn(_) => {}
+            ToGreeter::Hello { .. } | ToGreeter::Exit | ToGreeter::LoggedIn(_) | ToGreeter::Beside { .. } => {}
             ToGreeter::Notice(text) => self.screen.line(&text)?,
             ToGreeter::Ping => self.daemon.send(&FromGreeter::Alive)?,
             ToGreeter::Conversation { attempt } => {

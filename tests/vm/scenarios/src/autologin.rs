@@ -10,7 +10,7 @@ use crate::inside;
 use crate::keyboard::{M, SUPER};
 use crate::seat::{
     LOGIN_VT, Seat, asks_for_name, configure, configure_desktop, console_text, greeters, has_login_screen,
-    no_user_session, restart_mrrp, run as command, wait_for,
+    no_user_session, restart_mrrp, run as command, user_session, wait_for,
 };
 
 /// Long enough for another login, if there were one.
@@ -49,19 +49,25 @@ pub fn run() -> Result<()> {
     configure("[autologin]\nuser = \"tester\"\nagain = true\n")?;
     command("systemctl", &["reload", "mrrp.service"])?;
     let first = seat.log_in()?;
-    log_out(&seat)?;
+    leave(&seat)?;
+    // Between the two there may be no session for only a millisecond or two.
+    wait_for("there is another session", || Ok(user_session()?.is_some_and(|next| next.id() != first.id())))?;
     let second = seat.desktop()?;
-    ensure!(second.id() != first.id(), "it is still the same session");
     second.expect(&[("Service", "mrrp-autologin")])?;
     println!("ok: with again = true, it is repeated after a logout");
     Ok(())
 }
 
-/// Leaves the desktop, after it has been there long enough to be no failure.
 fn log_out(seat: &Seat) -> Result<()> {
+    leave(seat)?;
+    wait_for("the session is over", no_user_session)?;
+    Ok(())
+}
+
+/// Leaves the desktop, after it has been there long enough to be no failure.
+fn leave(seat: &Seat) -> Result<()> {
     wait_for("the session counts as working", || Ok(greeters()?.is_empty()))?;
     fs::remove_file(inside::REPORT)?;
     seat.keyboard.press(&[SUPER, M])?;
-    wait_for("the session is over", no_user_session)?;
     Ok(())
 }

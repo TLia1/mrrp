@@ -5,12 +5,14 @@ The package is called `mrrp` and installs:
 | Path | Contents |
 | --- | --- |
 | `/usr/bin/mrrp` | The command |
-| `/usr/lib/mrrp/` | `mrrpd`, `mrrp-exec`, `mrrp-greeter`, `mrrp-greetd`, and `mrrp.toml` with every setting |
+| `/usr/lib/mrrp/` | `mrrpd`, `mrrp-exec`, `mrrp-greeter`, `mrrp-greetd`, `mrrp-dbus`, and `mrrp.toml` with every setting |
 | `/usr/share/mrrp/themes/` | Bundled themes |
-| `/usr/lib/systemd/system/mrrp.service` | The unit |
-| `/usr/lib/sysusers.d/mrrp.conf` | `u mrrp - "Mrrp login screen" /var/cache/mrrp` |
+| `/usr/lib/systemd/system/` | `mrrp.service`, the unit, and `mrrp-dbus.service`, which the bus starts when somebody asks |
+| `/usr/share/dbus-1/` | What the bus has to know: `system.d/mrrp.conf` and `system-services/org.freedesktop.DisplayManager.service` |
+| `/usr/lib/sysusers.d/mrrp.conf` | The users `mrrp`, for the login screen, and `mrrp-dbus` |
 | `/usr/lib/tmpfiles.d/mrrp.conf` | `d /var/cache/mrrp 0700 mrrp mrrp 30d`: prepared images that nobody has used for a month go |
-| `/etc/pam.d/` | `mrrp`, `mrrp-greeter`, `mrrp-autologin` |
+| `/usr/share/man/` | `mrrp(1)`, `mrrp.toml(5)`, `mrrp-theme(5)`, `mrrpd(8)`, and `mrrp-preview(1)` with that program. Tests compare them with the commands, options and settings there are |
+| `/etc/pam.d/` | `mrrp`, `mrrp-greeter`, `mrrp-autologin`, `mrrp-fingerprint`. [Each distribution](../design/authentication.md#other-distributions) has its own |
 
 `mrrp-preview` is a separate package, because it needs a desktop's libraries. On Arch, the dependencies are `pam`, `systemd`, `seatd` (for libseat), `libinput`, `libxkbcommon` and `fontconfig`.
 
@@ -21,6 +23,10 @@ The package is called `mrrp` and installs:
 - systemd's pacman hooks create the user and the folder for pictures, and make the unit known. The install script fills the font cache.
 - Nothing enables or restarts the service. After an update, the old daemon goes on until somebody restarts it, and `pacman` and `mrrp doctor` say so.
 - What an administrator has changed in `/etc/pam.d` stays: the files are in `backup=()`.
+
+## For other distributions
+
+`cargo xtask dist --for fedora` (or `debian`, `opensuse`) lays out the same files with the PAM files for that one, and a package can take them from there. What is left to its packager: the users and folders, which systemd's own macros or hooks create from the two files in `/usr/lib`, the font cache, the [policy for SELinux](../install.md#selinux), and openSUSE's wish to have PAM files in `/usr/lib/pam.d`, where `mrrp doctor` finds them too.
 
 ## The unit
 

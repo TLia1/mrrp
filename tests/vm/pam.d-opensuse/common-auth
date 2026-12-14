@@ -1,0 +1,5 @@
+# After the security guide of SUSE Linux Enterprise. Nobody has read those of a
+# computer with openSUSE yet.
+auth        required                     pam_env.so
+auth        optional                     pam_gnome_keyring.so
+auth        required                     pam_unix.so try_first_pass

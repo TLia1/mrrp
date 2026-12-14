@@ -8,7 +8,7 @@ A display manager for Linux: it draws the login screen, checks who you are, star
 - **Sessions outlive it.** Yours goes on if Mrrp is restarted, updated or killed.
 - **No X server and no compositor** for the login screen, on every monitor.
 
-**Status: M7, daily driver, has begun.** All of this works, but so far only in a virtual machine: [no real computer](docs/hardware.md) has passed the checklist. Try it in the virtual machine or [on a spare VT](docs/install.md#trying-it-on-a-spare-vt) first, and keep your display manager installed. It starts Wayland sessions, and X11 sessions come with [M8](docs/development/roadmap.md).
+**Status: everything for 1.0 is written, and waits for real computers.** All of this works, but so far only in a virtual machine: [none of them](docs/hardware.md) has passed the checklist, and nobody else has [reviewed the part that runs as root](docs/development/review.md). Try it in the virtual machine or [on a spare VT](docs/install.md#trying-it-on-a-spare-vt) first, and keep your display manager installed. It starts Wayland and X11 sessions. [Milestones](docs/development/milestones.md#m8--hardening-and-10) has what is still open.
 
 ## Trying it
 

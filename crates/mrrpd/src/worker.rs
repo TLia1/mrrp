@@ -13,7 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use mrrp_core::config::{Config, Environment};
+use mrrp_core::config::{Config, Environment, Method};
+use mrrp_core::control;
 use mrrp_core::message::{
     Answer, FromWorker, GreeterKind, Here, Job, Login, Program, Prompt, Running, SessionState, ToWorker, VERSION,
     Wanted,
@@ -88,8 +89,9 @@ pub fn run() -> io::Result<()> {
     }
     let mut worker = Worker::new(daemon, signals)?;
     match (job, socket.map(Socket::from)) {
-        (Job::Login(login), Some(socket)) => worker.login(&login, Some(socket.into())),
-        (Job::Autologin(login), None) => worker.login(&login, None),
+        (Job::Login(login), Some(socket)) => worker.login(&login, Way::Password(shared(socket))),
+        (Job::Beside { method, login }, Some(socket)) => worker.login(&login, Way::Method(method, shared(socket))),
+        (Job::Autologin(login), None) => worker.login(&login, Way::Nothing),
         (Job::Greeter { vt, kind }, Some(socket)) => worker.greeter(vt, kind, socket),
         (job, _) => Err(io::Error::other(format!("the socket is missing, or one too many: {job:?}"))),
     }
@@ -118,12 +120,46 @@ struct Worker {
     poller: Poller,
 }
 
+/// How somebody proves who they are.
+enum Way {
+    /// With whatever PAM asks them, which is nearly always a password.
+    Password(Greeter),
+    /// With something that asks nothing, while another worker waits for the
+    /// password.
+    Method(Method, Greeter),
+    /// Not at all.
+    Nothing,
+}
+
+impl Way {
+    /// The PAM service.
+    fn rules(&self) -> String {
+        match self {
+            Self::Password(_) => LOGIN_RULES.to_owned(),
+            Self::Method(method, _) => method.service(),
+            Self::Nothing => AUTOLOGIN_RULES.to_owned(),
+        }
+    }
+
+    fn converse(&self) -> pam::Converse {
+        match self {
+            Self::Password(greeter) => ask_through(greeter),
+            Self::Method(method, greeter) => tell_through(method, greeter),
+            Self::Nothing => Box::new(|_: Question<'_>| None),
+        }
+    }
+}
+
 /// What the poller knows the two descriptors by.
 const DAEMON: u64 = 0;
 const SIGNALS: u64 = 1;
 
 /// How PAM's modules get their answers while there is a greeter to ask.
 type Greeter = Rc<RefCell<Channel<Prompt, Answer>>>;
+
+fn shared(socket: Socket) -> Greeter {
+    Rc::new(RefCell::new(socket.into()))
+}
 
 impl Worker {
     fn new(daemon: Channel<FromWorker, ToWorker>, signals: Signals) -> io::Result<Self> {
@@ -133,40 +169,37 @@ impl Worker {
         Ok(Self { daemon, daemon_gone: false, here: None, program: None, signals, poller })
     }
 
-    /// Runs a user's login, from the first question to the logout. Without a
-    /// greeter there is nobody to ask.
-    fn login(&mut self, login: &Login, greeter: Option<Channel<Prompt, Answer>>) -> io::Result<()> {
-        let rules = if greeter.is_some() { LOGIN_RULES } else { AUTOLOGIN_RULES };
+    /// Runs a user's login, from the first question to the logout.
+    fn login(&mut self, login: &Login, way: Way) -> io::Result<()> {
+        let rules = way.rules();
         // Before the password: it would be typed for nothing.
         let session = match find_session(&login.session) {
             Ok(session) => session,
             Err(e) => return self.fail(e),
         };
-        if !process::has_pam_rules(rules) {
+        if !process::has_pam_rules(&rules) {
             return self.fail(format!("/etc/pam.d/{rules} is missing"));
         }
-        let greeter = greeter.map(|greeter| Rc::new(RefCell::new(greeter)));
-        let converse = greeter.as_ref().map_or_else(|| Box::new(|_: Question<'_>| None) as _, ask_through);
-        let mut pam = match Transaction::start(rules, Some(&login.user), converse) {
+        let mut pam = match Transaction::start(&rules, Some(&login.user), way.converse()) {
             Ok(pam) => pam,
             Err(e) => return self.fail(e.to_string()),
         };
-        let user = match authenticate(&mut pam, login.allow_root, greeter.is_some()) {
+        let user = match authenticate(&mut pam, login.allow_root, matches!(way, Way::Password(_))) {
             Ok(user) => user,
-            Err(refusal) => return self.refuse(&pam, login, &refusal, greeter.as_deref()),
+            Err(refusal) => return self.refuse(&pam, login, refusal, &way),
         };
         // The password is no longer needed.
         pam.end_conversation();
-        let desktop = match (session, &greeter) {
+        let desktop = match (session, &way) {
             (Some(session), _) => Desktop::Session(session),
-            (None, Some(greeter)) => match ask_for_program(&greeter.borrow()) {
+            (None, Way::Password(greeter)) => match ask_for_program(&greeter.borrow()) {
                 Ok(program) => Desktop::Program(program),
                 Err(e) => return self.fail(e),
             },
-            (None, None) => return self.fail("nobody has said what to start".to_owned()),
+            (None, _) => return self.fail("nobody has said what to start".to_owned()),
         };
         // And neither is who typed it.
-        drop(greeter);
+        drop(way);
 
         let running = running_session(&user);
         let (name, uid, id) = (user.name.clone(), user.uid, desktop.id());
@@ -182,7 +215,8 @@ impl Worker {
             Ok(vt) => vt,
             Err(e) => return self.fail(format!("preparing VT {vt}: {e}")),
         };
-        let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: desktop.name() };
+        let kind = if desktop.kind() == Kind::X11 { "x11" } else { "wayland" };
+        let seat = Seat { vt: &vt, kind, class: Some("user"), desktop: desktop.name() };
         if let Err(e) = open_session(&mut pam, &user, &seat) {
             ownership::give_back(&vt);
             return self.fail(e);
@@ -199,7 +233,9 @@ impl Worker {
         };
         self.tell(&FromWorker::SessionOpen { id: here.id.clone() });
         self.here = Some(here);
-        if !self.wait_for_go(&vt)? {
+        // From here on there is a session to close, so no error may end this
+        // early.
+        if !self.wait_for_go(&vt).unwrap_or_else(|e| lost("the VT", &e)) {
             log!("the session is closed again, it never came to the front");
             self.close(pam, &vt);
             return Ok(());
@@ -210,9 +246,9 @@ impl Worker {
             Ok(mut child) => {
                 log!("{} runs as process {} on VT {}", desktop.described(), child.id(), vt.number());
                 self.set_state(SessionState::Running);
-                self.say_started(&child)?;
+                self.say_started(&child);
                 process::release_memory();
-                self.wait_for_end(&mut child, Some(&vt))?
+                self.stay_with(&mut child, Some(&vt))
             }
             Err(e) => format!("{LAUNCHER} did not start: {e}"),
         };
@@ -221,8 +257,11 @@ impl Worker {
         self.program = None;
         self.set_state(SessionState::Ended);
         self.tell(&FromWorker::Ended { how });
-        let vt = hold_vt(vt.number())?;
-        let explain = self.wait_for_release(&vt)?;
+        let vt = hold_vt(vt.number()).unwrap_or_else(|e| {
+            log!("{e}");
+            vt
+        });
+        let explain = self.wait_for_release(&vt).unwrap_or_else(|e| lost("the VT", &e));
         self.close(pam, &vt);
         // Last: it takes longer than anyone should wait for the login screen.
         if explain {
@@ -252,36 +291,14 @@ impl Worker {
             return self.fail(e);
         }
 
-        let mut command = match kind {
-            GreeterKind::Graphical => Command::new(neighbour(GRAPHICAL_GREETER)?),
-            GreeterKind::DefaultTheme => {
-                let mut command = Command::new(neighbour(GRAPHICAL_GREETER)?);
-                command.arg(DEFAULT_THEME);
-                command
-            }
-            GreeterKind::Foreign => Command::new(neighbour(FOREIGN_GREETER)?),
-            GreeterKind::Text => {
-                let mut command = Command::new(process::THIS_PROGRAM);
-                command.arg0("mrrpd").arg("text-greeter");
-                command
-            }
-        };
-        command.stdin(vt.try_clone()?).stdout(vt.try_clone()?).stderr(Stdio::null());
-        set_environment(&mut command, &mut pam, &user, None);
-        // There is no other way to the devices, and no need to look for one.
-        command.env("LIBSEAT_BACKEND", "logind");
-        if kind == GreeterKind::Foreign {
-            // It may be one for a terminal.
-            command.env("TERM", "linux");
-        }
-        process::pass_socket(&mut command, socket)?;
         let setup = Setup { user: &user, allow_root: false, terminal: &vt, log_name: GREETER_LOG, output_too: false };
-        let how = match process::spawn_as(command, setup) {
+        let command = greeter_command(kind, &user, &mut pam, &vt, socket);
+        let how = match command.and_then(|command| process::spawn_as(command, setup)) {
             // Without this process's copy of the socket the daemon sees
             // when the greeter is gone. It went with the command.
             Ok(mut child) => {
-                self.say_started(&child)?;
-                self.wait_for_end(&mut child, None)?
+                self.say_started(&child);
+                self.stay_with(&mut child, None)
             }
             Err(e) => format!("it did not start: {e}"),
         };
@@ -294,25 +311,24 @@ impl Worker {
 
     /// Reports a refused login: to the daemon first, which then already
     /// knows about the delay when the greeter asks for another attempt.
-    fn refuse(
-        &self,
-        pam: &Transaction,
-        login: &Login,
-        refusal: &Refusal,
-        greeter: Option<&RefCell<Channel<Prompt, Answer>>>,
-    ) -> io::Result<()> {
-        let Some(greeter) = greeter else {
-            let why = match refusal {
-                Refusal::Wrong => "PAM refuses it",
-                Refusal::Because(reason) => reason,
-            };
-            return self.fail(format!("{} was not logged in automatically: {why}", login.user));
-        };
+    fn refuse(&self, pam: &Transaction, login: &Login, refusal: Refusal, way: &Way) -> io::Result<()> {
         let retry_after_ms = u32::try_from(pam.fail_delay().as_millis()).unwrap_or(u32::MAX);
+        let greeter = match (way, &refusal) {
+            (Way::Nothing, _) => {
+                let why = if let Refusal::Because(reason) = &refusal { reason } else { "PAM refuses it" };
+                return self.fail(format!("{} was not logged in automatically: {why}", login.user));
+            }
+            // No finger for too long, for example, which is nothing to report
+            // each time. The daemon does if it matters.
+            (Way::Method(..), Refusal::Because(reason)) => {
+                self.tell(&FromWorker::Failed { reason: reason.clone() });
+                return Ok(());
+            }
+            (Way::Method(_, greeter) | Way::Password(greeter), _) => greeter.borrow(),
+        };
         self.tell(&FromWorker::Denied { retry_after_ms });
-        let greeter = greeter.borrow();
         if let Refusal::Because(reason) = refusal {
-            let _ = greeter.send(&Prompt::Error(reason.clone()));
+            let _ = greeter.send(&Prompt::Error(reason));
         }
         let _ = greeter.send(&Prompt::Denied { retry_after_ms });
         Ok(())
@@ -335,14 +351,17 @@ impl Worker {
     }
 
     /// Gives the daemon a way to notice the end of a program that this worker
-    /// does not live to see.
-    fn say_started(&mut self, child: &Child) -> io::Result<()> {
-        let program = process::pidfd(child)?;
-        if let Err(e) = self.daemon.send_with(&FromWorker::Started, Some(program.as_fd())) {
-            log!("telling the daemon: {e}");
+    /// does not live to see. Only then is it needed, so things go on without.
+    fn say_started(&mut self, child: &Child) {
+        match process::pidfd(child) {
+            Ok(program) => {
+                if let Err(e) = self.daemon.send_with(&FromWorker::Started, Some(program.as_fd())) {
+                    log!("telling the daemon: {e}");
+                }
+                self.program = Some(program);
+            }
+            Err(e) => log!("the daemon could not watch process {}: {e}", child.id()),
         }
-        self.program = Some(program);
-        Ok(())
     }
 
     fn set_state(&mut self, state: SessionState) {
@@ -375,6 +394,16 @@ impl Worker {
                 _ => {}
             }
         }
+    }
+
+    /// [`Self::wait_for_end`]. Should that fail, nobody would look after the
+    /// program any more, so it has to go.
+    fn stay_with(&mut self, child: &mut Child, vt: Option<&Vt>) -> String {
+        self.wait_for_end(child, vt).unwrap_or_else(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("it was killed, since its worker could not wait for it: {e}")
+        })
     }
 
     /// Waits until the session's first process ends, and says how it did.
@@ -494,6 +523,14 @@ impl Desktop {
         }
     }
 
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Session(session) => session.id.kind(),
+            Self::Program(program) if program.variable(TYPE) == Some("x11") => Kind::X11,
+            Self::Program(_) => Kind::Wayland,
+        }
+    }
+
     fn described(&self) -> String {
         match self {
             Self::Session(session) => session.id.to_string(),
@@ -507,9 +544,6 @@ impl Desktop {
 fn find_session(wanted: &Wanted) -> Result<Option<Session>, String> {
     match wanted {
         Wanted::Program => Ok(None),
-        Wanted::This(id) if id.kind() == Kind::X11 => {
-            Err(format!("{id} is an X11 session, and Mrrp cannot start these yet"))
-        }
         Wanted::This(id) => session::find(id).map(Some).map_err(|e| format!("the session {id} cannot be started: {e}")),
         // Nobody has chosen one, so the first that the login screen would offer.
         Wanted::Any => {
@@ -527,9 +561,9 @@ fn ask_for_program(greeter: &Channel<Prompt, Answer>) -> Result<Program, String>
     let answer = greeter.send(&Prompt::Program).and_then(|()| greeter.receive());
     let Ok(Some((Answer(text), _))) = answer else { process::exit_now(0) };
     let program = Program::from_text(&text.into_inner()).ok_or("the login screen has named no program")?;
-    match program.variable("XDG_SESSION_TYPE") {
-        None | Some("" | "wayland") => Ok(program),
-        Some(kind) => Err(format!("Mrrp starts only Wayland sessions, and not yet one of the type {kind}")),
+    match program.variable(TYPE) {
+        None | Some("" | "wayland" | "x11") => Ok(program),
+        Some(kind) => Err(format!("Mrrp starts only graphical sessions, and not one of the type {kind}")),
     }
 }
 
@@ -626,10 +660,32 @@ fn ask_through(greeter: &Greeter) -> pam::Converse {
     })
 }
 
+/// Tells the greeter what PAM has to say, and answers nothing. To ask is for
+/// the password's rules: two questions at once would be one too many.
+fn tell_through(method: &Method, greeter: &Greeter) -> pam::Converse {
+    let (rules, greeter) = (method.service(), greeter.clone());
+    Box::new(move |question| {
+        let message = match question {
+            Question::Info(text) => Prompt::Info(text.to_owned()),
+            Question::Error(text) => Prompt::Error(text.to_owned()),
+            Question::Secret(_) | Question::Visible(_) => {
+                log!("/etc/pam.d/{rules} asks a question, and nobody can answer beside the password");
+                process::exit_now(0)
+            }
+        };
+        // If nobody listens, the daemon is about to end this process.
+        let _ = greeter.borrow().send(&message);
+        None
+    })
+}
+
+/// The variable that says what kind of session it is.
+const TYPE: &str = "XDG_SESSION_TYPE";
+
 /// What logind is told about a session.
 struct Seat<'a> {
     vt: &'a Vt,
-    /// `XDG_SESSION_TYPE`.
+    /// [`TYPE`].
     kind: &'a str,
     class: Option<&'a str>,
     desktop: Option<&'a str>,
@@ -643,7 +699,7 @@ fn open_session(pam: &mut Transaction, user: &User, seat: &Seat<'_>) -> Result<(
         pam.set_terminal(&format!("tty{number}"))?;
         pam.set_variable("XDG_SEAT", "seat0")?;
         pam.set_variable("XDG_VTNR", &number.to_string())?;
-        pam.set_variable("XDG_SESSION_TYPE", seat.kind)?;
+        pam.set_variable(TYPE, seat.kind)?;
         if let Some(class) = seat.class {
             pam.set_variable("XDG_SESSION_CLASS", class)?;
         }
@@ -671,12 +727,22 @@ fn variable(pam: &mut Transaction, name: &str) -> Option<String> {
 /// reads what only they may read.
 fn start_session(desktop: &Desktop, login: &Login, user: &User, pam: &mut Transaction, vt: &Vt) -> io::Result<Child> {
     let mut command = Command::new(neighbour(LAUNCHER)?);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if desktop.kind() == Kind::X11 {
+        // The server's script lets only people at the console in, and that
+        // is how it tells.
+        command.stdin(vt.try_clone()?);
+    }
+    if let Desktop::Session(session) = desktop
+        && session.id.kind() == Kind::X11
+    {
+        command.arg("x11");
+    }
     match login.environment {
         Environment::LoginShell => {}
         Environment::Profile => drop(command.arg("profile")),
         Environment::Clean => drop(command.arg("session")),
     }
-    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     set_environment(&mut command, pam, user, Some(desktop));
     match desktop {
         Desktop::Session(session) => command.env(session::VARIABLE, session.id.as_str()),
@@ -684,6 +750,40 @@ fn start_session(desktop: &Desktop, login: &Login, user: &User, pam: &mut Transa
     };
     let allow_root = login.allow_root;
     process::spawn_as(command, Setup { user, allow_root, terminal: vt, log_name: SESSION_LOG, output_too: true })
+}
+
+/// The login screen, with the VT as its terminal and `socket` to the daemon.
+fn greeter_command(
+    kind: GreeterKind,
+    user: &User,
+    pam: &mut Transaction,
+    vt: &Vt,
+    socket: Socket,
+) -> io::Result<Command> {
+    let mut command = match kind {
+        GreeterKind::Graphical => Command::new(neighbour(GRAPHICAL_GREETER)?),
+        GreeterKind::DefaultTheme => {
+            let mut command = Command::new(neighbour(GRAPHICAL_GREETER)?);
+            command.arg(DEFAULT_THEME);
+            command
+        }
+        GreeterKind::Foreign => Command::new(neighbour(FOREIGN_GREETER)?),
+        GreeterKind::Text => {
+            let mut command = Command::new(process::THIS_PROGRAM);
+            command.arg0("mrrpd").arg("text-greeter");
+            command
+        }
+    };
+    command.stdin(vt.try_clone()?).stdout(vt.try_clone()?).stderr(Stdio::null());
+    set_environment(&mut command, pam, user, None);
+    // There is no other way to the devices, and no need to look for one.
+    command.env("LIBSEAT_BACKEND", "logind");
+    if kind == GreeterKind::Foreign {
+        // It may be one for a terminal.
+        command.env("TERM", "linux");
+    }
+    process::pass_socket(&mut command, socket)?;
+    Ok(command)
 }
 
 /// The environment of a session is built from nothing: the daemon's own
@@ -696,6 +796,10 @@ fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, de
     set("LOGNAME", user.name.as_ref());
     set("SHELL", user.shell.as_os_str());
     set("PATH", DEFAULT_PATH.as_ref());
+    if desktop.is_some() {
+        // For the desktop's "Switch user".
+        set(control::SEAT_PATH_VARIABLE, control::SEAT_PATH.as_ref());
+    }
     match desktop {
         Some(Desktop::Session(session)) => {
             set("DESKTOP_SESSION", session.id.name().as_ref());
@@ -731,6 +835,12 @@ fn hold_vt(number: u32) -> io::Result<Vt> {
         log!("taking VT {number} back: {e}");
     }
     Ok(vt)
+}
+
+/// For a wait that has failed: what was waited for will not come.
+fn lost(what: &str, e: &io::Error) -> bool {
+    log!("waiting for {what}: {e}");
+    false
 }
 
 /// Makes the login screen's VT ready for it. The daemon owns it until

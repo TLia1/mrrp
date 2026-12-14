@@ -124,6 +124,20 @@ mod tests {
     }
 
     #[test]
+    fn the_manual_has_every_command() {
+        let page = include_str!("../../../packaging/man/mrrp.1").replace('\\', "");
+        let cli = Cli::command();
+        let has = |name: &str| page.lines().any(|line| line.starts_with(&format!(".B mrrp {name}")));
+        for command in cli.get_subcommands() {
+            let name = command.get_name();
+            assert!(has(name), "the manual does not have {name}");
+            for inner in command.get_subcommands() {
+                assert!(has(&format!("{name} {}", inner.get_name())), "nor {name} {}", inner.get_name());
+            }
+        }
+    }
+
+    #[test]
     fn only_errors_make_it_fail() {
         let check = |text: &str| report(&Config::default().apply(Path::new("/etc/mrrp/mrrp.toml"), text));
         assert_eq!(check("version = 1\n"), ("No problems.\n".to_owned(), ExitCode::SUCCESS));

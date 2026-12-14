@@ -2,7 +2,7 @@
 
 Nine milestones lead from an empty workspace to 1.0. Each one ends in something you can use, and its gate is the definition of done. You can log in with Mrrp from M1, and it replaces SDDM on the laptop at M7.
 
-**M7 has begun:** the package and `mrrp doctor` are there, and the laptop still has to pass the [hardware checklist](../hardware.md). [Milestones](milestones.md) has the steps of each one, and what to watch out for.
+**Everything that can be built is there, up to M8.** The gates that are open need real computers and other people. [Milestones](milestones.md) has the steps of each one, and what to watch out for.
 
 | Milestone | Scope | Gate |
 | --- | --- | --- |
@@ -13,8 +13,8 @@ Nine milestones lead from an empty workspace to 1.0. Each one ends in something 
 | M4 · Handoff | Last frame held, failure path, Plymouth, gap monitor, fault injection | 100 logins in the VM without a gap; `stall` passes |
 | M5 · Themes | Options, parts library, image preparation, sandbox, preview, bridge for other greeters | Changing the theme is one line; the Penumbra theme is ported |
 | M6 · Small and permanent | Greeter on demand, descriptor store, control socket, memory tests | The memory budget holds; killing the daemon or a worker harms no running session |
-| **M7 · Daily driver** | Package, `mrrp doctor`, hardware checklist | **Mrrp is the laptop's only display manager for two weeks** |
-| M8 · Hardening and 1.0 | seccomp, X11 sessions, fingerprint, D-Bus, translations, other distributions | 1.0 release; every machine in the test list passes the checklist |
+| **M7 · Daily driver** (open) | Package, `mrrp doctor`, hardware checklist | **Mrrp is the laptop's only display manager for two weeks** |
+| **M8 · Hardening and 1.0** (open) | seccomp, X11 sessions, fingerprint, D-Bus, translations, other distributions | **1.0 release; every machine in the test list passes the checklist** |
 
 The handoff (M4) comes before themes (M5) on purpose. It is the hardest part, and the most expensive to change later.
 

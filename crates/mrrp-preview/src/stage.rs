@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use mrrp_core::config::{Options, Problem, Severity, summary};
+use mrrp_core::session::Locale;
 use mrrp_theme::{Images, Monitor, Outside, Request, Screen, Source, Theme, View, Windows};
 use slint::PlatformError;
 use slint::platform::WindowEvent;
@@ -24,6 +25,7 @@ pub struct Stage {
     windows: Windows,
     /// The folder, or None for the theme that is built in.
     folder: Option<PathBuf>,
+    language: Locale,
     options: Options,
     monitor: Monitor,
     count: usize,
@@ -34,9 +36,17 @@ pub struct Stage {
 }
 
 impl Stage {
-    pub fn new(windows: Windows, source: &Source, options: Options, monitor: Monitor, count: usize) -> Self {
+    pub fn new(
+        windows: Windows,
+        source: &Source,
+        language: Locale,
+        options: Options,
+        monitor: Monitor,
+        count: usize,
+    ) -> Self {
         Self {
             windows,
+            language,
             folder: source.folder().map(Path::to_owned),
             options,
             monitor,
@@ -50,7 +60,7 @@ impl Stage {
     /// Loads the theme and shows it, or the default one with a notice, as
     /// the login screen would. Returns what is wrong with it.
     pub fn load(&mut self) -> Result<Vec<Problem>, PlatformError> {
-        let source = self.folder.as_deref().map_or_else(Source::built_in, Source::at);
+        let source = self.folder.as_deref().map_or_else(Source::built_in, Source::at).speaking(&self.language);
         let images = Images::new(Outside::open(&self.options), None);
         let (theme, broken) = match Theme::load(source, &self.options, images) {
             Ok(theme) => (theme, Vec::new()),

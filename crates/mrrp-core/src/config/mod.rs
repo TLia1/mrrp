@@ -10,6 +10,7 @@ mod reader;
 mod theme;
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ use reader::{Mistake, Section, Value, Word};
 pub use reader::{Place, Problem, Severity, nearest, summary};
 pub use theme::{Fit, Recipe, THEME_FILE, THEMES, ThemeFile, is_theme_name, with_theme};
 
-use crate::session::{Kind, Session, SessionId};
+use crate::session::{Session, SessionId};
 
 /// Where the administrator's files are.
 pub const FOLDER: &str = "/etc/mrrp";
@@ -170,6 +171,52 @@ pub struct Users {
     pub list: UserList,
     pub remember: bool,
     pub allow_root: bool,
+    /// What works at the same time as the password.
+    pub beside_password: Vec<Method>,
+}
+
+/// A way to prove who one is, such as `fingerprint`. Each has a PAM service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Method(String);
+
+impl Method {
+    const LONGEST: usize = 32;
+
+    /// These services of Mrrp's let anybody in. They are for root to start.
+    const NO_METHODS: [&str; 2] = ["greeter", "autologin"];
+
+    /// Its file in `/etc/pam.d`.
+    pub fn service(&self) -> String {
+        format!("mrrp-{}", self.0)
+    }
+}
+
+impl TryFrom<String> for Method {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        let is_plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+        match () {
+            () if Self::NO_METHODS.contains(&name.as_str()) => Err("that would let in anybody, without any proof"),
+            () if name.is_empty() || name.len() > Self::LONGEST || !name.chars().all(is_plain) => {
+                Err("expected a name of a-z, 0-9 and \"-\"")
+            }
+            () => Ok(Self(name)),
+        }
+    }
+}
+
+impl From<Method> for String {
+    fn from(method: Method) -> Self {
+        method.0
+    }
+}
+
+impl fmt::Display for Method {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +323,7 @@ impl Default for Users {
             list: UserList::Auto,
             remember: true,
             allow_root: false,
+            beside_password: Vec::new(),
         }
     }
 }
@@ -375,6 +423,7 @@ impl Config {
             s.read("list", &mut self.users.list);
             s.read("remember", &mut self.users.remember);
             s.read("allow_root", &mut self.users.allow_root);
+            s.read("beside_password", &mut self.users.beside_password);
         });
         root.section("sessions", |s| {
             s.read("default", &mut self.sessions.default);
@@ -395,8 +444,7 @@ impl Sessions {
     /// Whether the login screen offers a session. The others can still be
     /// named in the configuration, if they can be started at all.
     pub fn includes(&self, session: &Session) -> bool {
-        // X11 sessions need a server of their own, which comes with M8.
-        session.listed && session.id.kind() == Kind::Wayland && !self.hide.contains(&session.id)
+        session.listed && !self.hide.contains(&session.id)
     }
 }
 
@@ -544,6 +592,13 @@ impl Value for SessionId {
     }
 }
 
+impl Value for Method {
+    fn read(value: &Spanned<DeValue<'_>>) -> Result<Self, Mistake> {
+        let name = String::read(value)?;
+        Self::try_from(name.clone()).map_err(|why| Mistake::new(value, format!("{name:?}: {why}")))
+    }
+}
+
 impl Value for DefaultSession {
     fn read(value: &Spanned<DeValue<'_>>) -> Result<Self, Mistake> {
         match value.get_ref().as_str() {
@@ -610,6 +665,7 @@ mod tests {
                 list: UserList::Never,
                 remember: false,
                 allow_root: true,
+                beside_password: vec![Method("x".into())],
             },
             sessions: Sessions {
                 default: DefaultSession::This(session("x")),
@@ -640,6 +696,19 @@ mod tests {
         assert!(config.greeter.command.is_some());
         assert_eq!(config.theme_options.len(), 2);
         assert_eq!(config.display.outputs.len(), 1);
+    }
+
+    #[test]
+    fn a_method_is_never_one_that_lets_in_anybody() {
+        let methods = |name: &str| {
+            let (config, problems) = read(&format!("[users]\nbeside_password = [\"{name}\"]\n"));
+            assert_eq!(config.users.beside_password.is_empty(), !problems.is_empty(), "{problems:?}");
+            config.users.beside_password.iter().map(Method::service).collect::<Vec<_>>()
+        };
+        assert_eq!(methods("fingerprint"), ["mrrp-fingerprint"]);
+        for wrong in ["autologin", "greeter", "", "../x", "Smart card"] {
+            assert_eq!(methods(wrong), [""; 0], "{wrong:?}");
+        }
     }
 
     #[test]

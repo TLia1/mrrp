@@ -1,0 +1,8 @@
+policy_module(mrrp, 1.0)
+
+# Puts Mrrp where SELinux has every other display manager: in xdm_t. Nobody
+# has tried this yet (docs/install.md, "Fedora, Debian and openSUSE").
+
+gen_require(`
+    type bin_t, xdm_exec_t, xdm_var_lib_t, xdm_var_run_t;
+')

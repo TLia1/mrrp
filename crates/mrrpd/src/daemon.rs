@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -47,6 +48,10 @@ const FIRST_VT: u32 = 1;
 /// How many may be connected to the control socket at a time. The oldest has
 /// to make room for the next one: whoever means it has asked by then.
 const MOST_CLIENTS: usize = 16;
+
+/// How much the login screen is heard at a time. It says far less, and one
+/// that never stops must not keep the daemon from everything else.
+const MOST_MESSAGES: usize = 16;
 
 /// What systemd keeps for the next daemon goes by these names. It is the
 /// number of its VT that follows the last one.
@@ -113,6 +118,29 @@ struct Started {
     child: Child,
     /// Readable when it has ended.
     pidfd: OwnedFd,
+}
+
+impl Started {
+    fn new(command: &mut Command) -> io::Result<Self> {
+        let mut child = command.spawn()?;
+        match process::pidfd(&child) {
+            Ok(pidfd) => Ok(Self { child, pidfd }),
+            Err(e) => {
+                discard(&mut child);
+                Err(e)
+            }
+        }
+    }
+
+    fn discard(&mut self) {
+        discard(&mut self.child);
+    }
+}
+
+/// Ends a process that nothing would tell the end of.
+fn discard(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Somebody on the control socket.
@@ -324,6 +352,17 @@ impl Daemon {
                     return Ok(Some(Event::Gone(worker, e.to_string())));
                 }
             }
+            Action::StartMethod { worker, attempt, method, login } => {
+                let start = || -> io::Result<Socket> {
+                    let (worker_end, greeter_end) = Socket::pair()?;
+                    self.start_worker(worker, Job::Beside { method, login }, Some(worker_end))?;
+                    Ok(greeter_end)
+                };
+                match { start }() {
+                    Ok(socket) => self.tell_greeter(&ToGreeter::Beside { attempt }, Some(socket)),
+                    Err(e) => return Ok(Some(Event::Gone(worker, e.to_string()))),
+                }
+            }
             Action::TellGreeter(message) => self.tell_greeter(&message, None),
             Action::TellWorker(id, message) => self.tell_worker(id, &message),
             Action::Kill(id) => {
@@ -462,7 +501,8 @@ impl Daemon {
     }
 
     fn hear_greeter(&mut self, id: WorkerId) -> io::Result<()> {
-        loop {
+        // The poller reports what is left.
+        for _ in 0..MOST_MESSAGES {
             let Some((_, channel)) = self.greeter.as_ref().filter(|(greeter, _)| *greeter == id) else { return Ok(()) };
             let message = match channel.try_receive() {
                 Ok(Received::Message(message, _)) => message,
@@ -485,6 +525,7 @@ impl Daemon {
             workers.into_iter().try_for_each(|id| self.hear_worker(id))?;
             self.tell(Event::Greeter(id, message))?;
         }
+        Ok(())
     }
 
     // Workers
@@ -495,17 +536,21 @@ impl Daemon {
         command.arg0("mrrpd").arg("worker").stdin(Stdio::null());
         service::hide_from(&mut command);
         process::pass_socket(&mut command, theirs)?;
-        let child = command.spawn().during("starting a worker")?;
+        let mut process = Started::new(&mut command).during("starting a worker")?;
         drop(command);
-        let pidfd = process::pidfd(&child)?;
         let channel: Channel<ToWorker, FromWorker> = ours.into();
-        channel.send_with(&ToWorker::Start { version: VERSION, job }, socket.as_ref().map(AsFd::as_fd))?;
-
-        self.poller.add(&channel, Interest::Read, Source::Worker(id).number())?;
-        self.poller.add(&pidfd, Interest::Read, Source::Process(id).number())?;
-        let process_id = Some(child.id());
-        let process = Some(Started { child, pidfd });
-        self.workers.insert(id, Worker { process, id: process_id, channel: Some(channel) });
+        let set_up = || -> io::Result<()> {
+            let start = ToWorker::Start { version: VERSION, job };
+            channel.send_with(&start, socket.as_ref().map(AsFd::as_fd))?;
+            self.poller.add(&channel, Interest::Read, Source::Worker(id).number())?;
+            self.poller.add(&process.pidfd, Interest::Read, Source::Process(id).number())
+        };
+        if let Err(e) = set_up() {
+            process.discard();
+            return Err(e);
+        }
+        let process_id = Some(process.child.id());
+        self.workers.insert(id, Worker { process: Some(process), id: process_id, channel: Some(channel) });
         Ok(())
     }
 
@@ -632,6 +677,12 @@ impl Daemon {
             Ok(Received::Nothing) => return Ok(()),
             Ok(Received::Message(request, _)) => {
                 self.look_at_front()?;
+                let (uid, request) = match request {
+                    Request::LoginScreenFor { uid: other } if other != 0 && is_front_end(uid) => {
+                        (other, Request::Switch(None))
+                    }
+                    request => (uid, request),
+                };
                 self.tell(Event::Request(id, uid, request))?;
             }
             Ok(Received::Closed) => {}
@@ -686,14 +737,12 @@ impl Daemon {
             command.args(args).stdin(Stdio::null());
             service::hide_from(&mut command);
             process::reset_signals(&mut command);
-            let child = command.spawn()?;
-            let pidfd = process::pidfd(&child)?;
-            Ok(Helper { process: Started { child, pidfd }, what: what.clone(), report })
+            Ok(Helper { process: Started::new(&mut command)?, what: what.clone(), report })
         };
         let id = self.last_helper.wrapping_add(1);
-        let started = start().and_then(|helper| {
-            self.poller.add(&helper.process.pidfd, Interest::Read, Source::Helper(id).number())?;
-            Ok(helper)
+        let started = start().and_then(|mut helper| {
+            let added = self.poller.add(&helper.process.pidfd, Interest::Read, Source::Helper(id).number());
+            added.inspect_err(|_| helper.process.discard()).map(|()| helper)
         });
         match started {
             Ok(helper) => {
@@ -730,6 +779,14 @@ fn listen(poller: &Poller) -> io::Result<Listener> {
     let listener = Listener::bind(path)?;
     poller.add(&listener, Interest::Read, Source::Listener.number())?;
     Ok(listener)
+}
+
+/// Whether this is the user that `mrrp-dbus` runs as. What that says about who
+/// asks is believed, but it can ask for no more than the login screen, and
+/// not in the name of root.
+fn is_front_end(uid: u32) -> bool {
+    let owner = fs::symlink_metadata(control::FRONT_END).ok().filter(fs::Metadata::is_dir).map(|folder| folder.uid());
+    uid != 0 && owner == Some(uid)
 }
 
 /// Reads the configuration and keeps the little of it that the daemon needs.

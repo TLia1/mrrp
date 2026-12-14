@@ -50,7 +50,7 @@
 
 | What is missing | Why | What to do |
 | --- | --- | --- |
-| A session | It is an X11 session, which Mrrp does not start yet. Or its file says `NoDisplay`, or names a program in `TryExec` that is not installed. Or `sessions.hide` has it | [Session files](design/sessions.md#session-files) has the rules |
+| A session | Its file says `NoDisplay`, or names a program in `TryExec` that is not installed. Or it is for X11, and Xorg is not installed. Or `sessions.hide` has it | [Session files](design/sessions.md#session-files) has the rules |
 | All users | There are more than seven, so the name has to be typed | `users.list = "always"` |
 | One user | Their number is outside `users.min_uid` and `max_uid`, or they are hidden by `hide` or `hide_shells` | Their name can still be typed |
 | A user's picture | The login screen cannot read it. On Arch, home folders are closed to other users | [Pictures of users](configuration.md#pictures-of-users) |

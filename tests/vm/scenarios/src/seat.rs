@@ -85,15 +85,17 @@ pub fn configure(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Installs sessions as a package would, from the names of their files and
-/// what these contain. `/usr` is the host's and cannot be written to, so they
+/// Installs sessions as a package would, from their ids and what their files
+/// contain. `/usr` is the host's and cannot be written to, so they
 /// are in a file system of their own.
 pub fn install_sessions(files: &[(&str, &str)]) -> Result<()> {
     run("mount", &["-t", "tmpfs", "-o", "mode=0755", "tmpfs", "/usr/local/share"])?;
-    let folder = Path::new("/usr/local/share/wayland-sessions");
-    fs::create_dir(folder)?;
-    for (name, text) in files {
-        fs::write(folder.join(format!("{name}.desktop")), text)?;
+    let [wayland, x11] = ["wayland-sessions", "xsessions"].map(|name| Path::new("/usr/local/share").join(name));
+    fs::create_dir(&wayland)?;
+    fs::create_dir(&x11)?;
+    for (id, text) in files {
+        let path = id.strip_prefix("x11:").map_or_else(|| wayland.join(id), |name| x11.join(name));
+        fs::write(path.with_added_extension("desktop"), text)?;
     }
     Ok(())
 }

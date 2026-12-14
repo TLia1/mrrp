@@ -1,0 +1,157 @@
+.TH MRRP\-THEME 5 "" Mrrp "Mrrp Manual"
+.SH NAME
+mrrp\-theme \- themes of the Mrrp login screen
+.SH SYNOPSIS
+.IR /etc/mrrp/themes/ NAME /
+.br
+.IR /usr/share/mrrp/themes/ NAME /
+.SH DESCRIPTION
+A theme is a folder with a file in the language of Slint, a short
+.I theme.toml
+and its pictures and fonts.
+It can put anything anywhere, and can use neither the network, nor other programs, nor files outside of its folder.
+It does see the password while it is typed, as any login screen must.
+.PP
+This starts one from a template and shows it in a window, which follows every change:
+.PP
+.RS
+.nf
+mrrp theme new ./my\-theme
+mrrp theme preview ./my\-theme
+.fi
+.RE
+.PP
+The guide, with examples and everything that a theme can know and ask for, is at
+https://github.com/tlia1/mrrp/blob/main/docs/themes.md.
+.SH FILES
+.TP
+.I theme.slint
+Exports a component
+.BR Greeter ,
+which inherits from
+.BR Window .
+Mrrp makes one for each monitor, and sets its property
+.BR "in property <bool> primary" ,
+if it has one, on the monitor with the password field.
+.TP
+.I theme.toml
+What Mrrp has to know before. See below. Not needed if all of it is as it is without one.
+.TP
+.I lang/fr.po
+The theme's texts in another language, as gettext has them.
+Those in the source are written
+.BR @tr(\(dq...\(dq) .
+.TP
+.I preview.png
+A picture of it for others. Mrrp does not read it.
+.SH IMPORTS
+.TP
+.B \(dq@mrrp\(dq
+The global
+.BR Mrrp ,
+with the users, the sessions, PAM's question, its messages, the time and the rest, and callbacks to send an answer or to switch the computer off.
+.TP
+.B \(dq@mrrp\-widgets\(dq
+Parts that are ready:
+.BR LoginCard ,
+.BR PasswordField ,
+.BR Avatar ,
+.BR UserButtons ,
+.BR Clock ,
+.BR SessionButton ,
+.BR CleanButton ,
+.BR PowerButtons ,
+.BR Notice ,
+.BR Action ,
+and their colours in
+.BR Style .
+.SH THEME.TOML
+.SS [theme]
+.TP
+.B name
+For people. The name that counts is the one of the folder.
+.TP
+.BR api " = 1"
+The version of
+.BR @mrrp .
+.TP
+.BR slint " = \(dq1.19\(dq"
+The edition of Slint's language.
+.TP
+.BR entry " = \(dqtheme.slint\(dq"
+The file with the
+.BR Greeter .
+.TP
+.BR renderer " = \(dqcpu\(dq"
+What the theme needs to be drawn.
+.B \(dqgpu\(dq
+is accepted, and drawn by the CPU until there is something else.
+.SS [defaults]
+Values for options, where they are easier to write than in the
+.I .slint
+file, such as the name of a picture.
+.SS [images]
+Pictures to prepare once for each monitor, with a good filter.
+The name is the one of the option that gets the picture.
+.TP
+.B fit
+.B \(dqcover\(dq
+fills the monitor and cuts something off.
+.B \(dqcontain\(dq
+leaves something empty.
+.TP
+.B size
+The length of the sides of a square.
+.TP
+.B blur
+How far to blur it.
+.TP
+.B from
+The option with the original, if it is another one.
+.SH OPTIONS
+Every
+.B in
+and
+.B in\-out
+property of the
+.B Greeter
+is an option, which
+.B [theme_options]
+in
+.BR mrrp.toml (5)
+can set.
+.B mrrp theme options
+shows them.
+.SH EXAMPLE
+A whole theme:
+.PP
+.nf
+import { Clock, LoginCard, Style } from "@mrrp\-widgets";
+
+export component Greeter inherits Window {
+    in\-out property <color> accent <=> Style.accent;
+    in property <bool> primary: true;
+
+    background: #11111b;
+    Clock { y: parent.height * 18%; width: 100%; }
+    if root.primary: LoginCard {
+        y: parent.height * 50%;
+        init => { self.focus(); }
+    }
+}
+.fi
+.SH NOTES
+A theme that does not compile, crashes or hangs is replaced by the default one, and a line on top says why.
+.B Ctrl+Alt+Backspace
+does it by hand.
+.PP
+The CPU draws the login screen.
+It does not blur what is behind something, and does not rotate or scale elements.
+.B mrrp check
+says so if a theme tries.
+.SH SEE ALSO
+.BR mrrp (1),
+.BR mrrp\-preview (1),
+.BR mrrp.toml (5)
+.PP
+https://docs.slint.dev

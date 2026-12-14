@@ -11,6 +11,7 @@ mod options;
 mod source;
 mod view;
 mod window;
+mod words;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -27,6 +28,7 @@ pub use options::Described;
 pub use source::{DEFAULT, Source, installed};
 pub use view::{Choices, Layout, Phase, Session, User, View};
 pub use window::Windows;
+pub use words::Words;
 
 use options::Refused;
 

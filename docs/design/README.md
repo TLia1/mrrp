@@ -76,4 +76,4 @@ The risky parts of this design were built as throwaway prototypes before the des
 | Does the Plymouth splash stay until the login screen? | Yes, with no gap | VM |
 | Why did SDDM leave a black screen on 13 December? | Reproduced and explained, see [Why logins can go black](handoff.md#why-logins-can-go-black) | VM |
 
-Not tried yet: drawing on real GPUs, X11 sessions and fingerprint readers. Several monitors, hotplug and suspend work with the VM's virtual hardware since M3, which says little about real drivers. [Risks](../development/roadmap.md#risks) lists what each could break.
+Not tried yet: drawing on real GPUs, X11 desktops other than the test's, real fingerprint readers, and SELinux. Several monitors, hotplug and suspend work with the VM's virtual hardware since M3, which says little about real drivers. [Risks](../development/roadmap.md#risks) lists what each could break.

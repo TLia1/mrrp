@@ -19,7 +19,7 @@ use mrrp_sys::clock::{Alarm, Formatter, Ring};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::{During, log, login_screen, process, terminal};
-use mrrp_theme::{Fonts, Images, Layout, Outside, Request, Source, Theme, View, Windows};
+use mrrp_theme::{Fonts, Images, Layout, Outside, Request, Source, Theme, View, Windows, Words};
 use slint::platform::{duration_until_next_timer_update, update_timers_and_animations};
 
 use crate::cards::{self, Watch};
@@ -40,6 +40,8 @@ const UDEV: u64 = 4;
 const ALARM: u64 = 5;
 /// This one and those after it.
 const CARDS: u64 = 6;
+/// So are these, for the workers that try other methods than the password.
+const BESIDE: u64 = 1 << 32;
 
 /// How long an animation waits for its next picture if no screen sets the
 /// pace.
@@ -66,15 +68,20 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
     // First all that cannot be had from inside of the sandbox.
     let (config, problems) = Config::load();
     let mut notices: Vec<String> = config::summary(&problems).into_iter().collect();
+    let language = Locale::system();
+    let mut missing = None;
     let (source, options) = match Source::find(&config.greeter.theme) {
         Ok(source) if !with_default_theme => (source, config.theme_options.clone()),
         Err(e) if !with_default_theme => {
             log!("{e}");
-            notices.insert(0, format!("This is the default theme: {e}."));
+            missing = Some(e);
             (Source::built_in(), Options::new())
         }
         _ => (Source::built_in(), Options::new()),
     };
+    let source = source.speaking(&language);
+    let words = source.words();
+    notices.splice(0..0, missing.map(|e| words.with("This is the default theme: {}.", &[&e])));
     let outside = Outside::open(&options);
     let offer = login_screen::offer(&config, remembered);
     let avatars = avatars::find(&offer.people);
@@ -88,7 +95,7 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
     // The slowest part after a boot, and it needs nothing from the rest.
     let fonts = thread::spawn(Fonts::find);
     // The theme does not need the screens yet, and they may take a while.
-    let theme = load_theme(source, &options, outside, &mut notices)?;
+    let theme = load_theme(source, &options, outside, &language, &mut notices)?;
 
     let requests = Rc::new(RefCell::new(Vec::new()));
     let asks = requests.clone();
@@ -104,7 +111,7 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
 
     // They know other names than the list.
     let others = !config.users.hide.is_empty() || config.users.allow_root;
-    let login = Login::new(offer, others, avatars);
+    let login = Login::new(offer, others, avatars, words.clone());
     let layouts = names.list().into_iter().map(|(id, label)| Layout { id, label }).collect();
     let view = View { sessions: login.sessions(), layouts, host_name, power, ..View::default() };
     let fonts = fonts.join().map_err(|_| io::Error::other("the fonts cannot be read"))?;
@@ -115,6 +122,8 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
         screens: Screens::new(&seat, (&poller, CARDS), (theme, windows), asks, &config),
         daemon,
         worker: None,
+        beside: Vec::new(),
+        last_beside: BESIDE,
         poller,
         seat,
         watch,
@@ -125,6 +134,7 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
         config,
         login,
         view,
+        words,
         notices,
         theme_problems: 0,
         requests,
@@ -145,7 +155,14 @@ pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
 }
 
 /// Loads the theme, or the one that is built in if it is broken.
-fn load_theme(source: Source, options: &Options, outside: Outside, notices: &mut Vec<String>) -> io::Result<Theme> {
+fn load_theme(
+    source: Source,
+    options: &Options,
+    outside: Outside,
+    language: &Locale,
+    notices: &mut Vec<String>,
+) -> io::Result<Theme> {
+    let words = source.words();
     let cache = || Some(sandbox::CACHE.into());
     let name = source.name().to_owned();
     let started = Instant::now();
@@ -158,15 +175,18 @@ fn load_theme(source: Source, options: &Options, outside: Outside, notices: &mut
     };
     problems.iter().for_each(|problem| log!("{}", problem.in_full()));
     let why = config::summary(&problems).unwrap_or_default();
-    notices.insert(0, format!("The theme {name} cannot be used. {why}"));
+    notices.insert(0, words.with("The theme {} cannot be used. {}", &[&name, &why]));
     let images = Images::new(Outside::default(), cache());
-    Theme::load(Source::built_in(), &Options::new(), images)
+    Theme::load(Source::built_in().speaking(language), &Options::new(), images)
         .map_err(|problems| io::Error::other(config::summary(&problems).unwrap_or_default()))
 }
 
 struct App {
     daemon: Channel<FromGreeter, ToGreeter>,
     worker: Option<Channel<Answer, Prompt>>,
+    /// Those that only have something to say, with their numbers.
+    beside: Vec<(u64, Channel<Answer, Prompt>)>,
+    last_beside: u64,
     poller: Rc<Poller>,
     seat: Seat,
     watch: Watch,
@@ -181,6 +201,7 @@ struct App {
     /// What all screens show.
     view: View,
     /// What whoever looks after this computer should know.
+    words: Rc<Words>,
     notices: Vec<String>,
     /// How many of the theme's problems have been reported.
     theme_problems: usize,
@@ -250,6 +271,7 @@ impl App {
                         }
                     }
                     WORKER => self.worker_message()?,
+                    beside if beside > BESIDE => self.beside_message(beside)?,
                     // Asked at the beginning of each round.
                     SEAT => {}
                     INPUT => self.read_input()?,
@@ -631,11 +653,19 @@ impl App {
                 Received::Message(ToGreeter::Conversation { attempt }, descriptor) => {
                     self.meet_worker(attempt, descriptor)?;
                 }
+                Received::Message(ToGreeter::Beside { attempt }, descriptor) => {
+                    if let Some(descriptor) = descriptor.filter(|_| self.login.expects_beside(attempt)) {
+                        self.last_beside += 1;
+                        let worker = Channel::from(Socket::from(descriptor));
+                        self.poller.add(&worker, Interest::Read, self.last_beside)?;
+                        self.beside.push((self.last_beside, worker));
+                    }
+                }
                 Received::Message(message, _) => {
                     match &message {
                         ToGreeter::Autologin { splash: true, .. } => self.quiet_until = Some(Instant::now() + QUIET),
                         ToGreeter::Failed { reason, log } => log!("{reason} ({} lines of its log)", log.len()),
-                        ToGreeter::Notice(notice) => self.notices.insert(0, notice.clone()),
+                        ToGreeter::Notice(notice) => self.notices.insert(0, self.words.message(notice)),
                         _ => {}
                     }
                     self.login.daemon(message);
@@ -661,15 +691,37 @@ impl App {
             Ok(Received::Message(prompt, _)) => self.login.prompt(prompt),
             Ok(Received::Nothing) => {}
             // What happens next is the daemon's to say.
-            Ok(Received::Closed) | Err(_) => self.hang_up()?,
+            Ok(Received::Closed) | Err(_) => self.forget_worker()?,
         }
         Ok(())
     }
 
-    fn hang_up(&mut self) -> io::Result<()> {
+    fn beside_message(&mut self, number: u64) -> io::Result<()> {
+        let Some(index) = self.beside.iter().position(|(other, _)| *other == number) else { return Ok(()) };
+        match self.beside[index].1.try_receive() {
+            Ok(Received::Message(prompt, _)) => self.login.beside(prompt),
+            Ok(Received::Nothing) => {}
+            Ok(Received::Closed) | Err(_) => {
+                let (_, worker) = self.beside.swap_remove(index);
+                self.poller.remove(worker.as_fd())?;
+                self.login.beside_is_gone();
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_worker(&mut self) -> io::Result<()> {
         match self.worker.take() {
             Some(worker) => self.poller.remove(worker.as_fd()),
             None => Ok(()),
         }
+    }
+
+    /// Forgets all that belongs to an attempt.
+    fn hang_up(&mut self) -> io::Result<()> {
+        for (_, worker) in self.beside.drain(..) {
+            self.poller.remove(worker.as_fd())?;
+        }
+        self.forget_worker()
     }
 }

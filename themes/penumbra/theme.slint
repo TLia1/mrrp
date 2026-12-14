@@ -166,7 +166,7 @@ component PasswordField inherits Rectangle {
     }
     // Whoever has the cursor in an empty field knows what it is for, unless
     // something else is asked than usual.
-    if field.text == "" && (!root.has-focus || Mrrp.prompt != "Password"): Text {
+    if field.text == "" && (!root.has-focus || Mrrp.prompt != @tr("Password")): Text {
         width: field.width;
         horizontal-alignment: center;
         overflow: elide;
@@ -198,7 +198,7 @@ component Status inherits Text {
     property <bool> is-wrong: Mrrp.phase == Phase.failed;
 
     // PAM's and the session's own words say more, if there are any.
-    text: root.busy ? "Signing in…" : Mrrp.message == "Wrong name or password." ? "Sign-in failed. Please try again." : Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock ? "Caps Lock is on" : "";
+    text: root.busy ? @tr("Signing in…") : Mrrp.message == @tr("Wrong name or password.") ? @tr("Sign-in failed. Please try again.") : Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock ? @tr("Caps Lock is on") : "";
     color: root.busy ? P.text-soft : root.is-wrong ? P.rose : Mrrp.message != "" ? P.text-soft : P.amber;
     font-size: P.letters(12);
     horizontal-alignment: center;
@@ -337,7 +337,7 @@ component PowerDialog inherits Rectangle {
             Text {
                 x: 6 * P.u;
                 y: 6 * P.u;
-                text: root.action == PowerAction.restart ? "Restart computer?" : "Shut down computer?";
+                text: root.action == PowerAction.restart ? @tr("Restart computer?") : @tr("Shut down computer?");
                 color: P.text;
                 font-size: P.letters(13);
                 font-weight: 700;
@@ -349,13 +349,13 @@ component PowerDialog inherits Rectangle {
                 height: 22 * P.u;
                 spacing: 8 * P.u;
                 DialogButton {
-                    text: "OK";
+                    text: @tr("OK");
                     clicked => {
                         Mrrp.power(root.action);
                         root.closed();
                     }
                 }
-                cancel := DialogButton { text: "Cancel"; clicked => { root.closed(); } }
+                cancel := DialogButton { text: @tr("Cancel"); clicked => { root.closed(); } }
             }
         }
     }
@@ -475,24 +475,24 @@ export component Greeter inherits Window {
         spacing: 6 * P.u;
         opacity: root.shown;
         if Mrrp.can-start-clean: FooterButton {
-            text: Mrrp.clean ? "Without your shell's settings" : "Try without your shell's settings";
+            text: Mrrp.clean ? @tr("Without your shell's settings") : @tr("Try without your shell's settings");
             clicked => {
                 Mrrp.clean = !Mrrp.clean;
                 password.focus();
             }
         }
         SessionBox { is-open <=> sessions.is-open; }
-        if Mrrp.can-suspend: FooterButton { text: "Suspend"; clicked => { Mrrp.power(PowerAction.suspend); } }
-        if Mrrp.can-hibernate: FooterButton { text: "Hibernate"; clicked => { Mrrp.power(PowerAction.hibernate); } }
+        if Mrrp.can-suspend: FooterButton { text: @tr("Suspend"); clicked => { Mrrp.power(PowerAction.suspend); } }
+        if Mrrp.can-hibernate: FooterButton { text: @tr("Hibernate"); clicked => { Mrrp.power(PowerAction.hibernate); } }
         if Mrrp.can-restart: FooterButton {
-            text: "Restart";
+            text: @tr("Restart");
             clicked => {
                 root.power = PowerAction.restart;
                 root.asks-first = true;
             }
         }
         if Mrrp.can-power-off: FooterButton {
-            text: "Shut down";
+            text: @tr("Shut down");
             clicked => {
                 root.power = PowerAction.power-off;
                 root.asks-first = true;

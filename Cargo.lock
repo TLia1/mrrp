@@ -2496,6 +2496,11 @@ dependencies = [
 [[package]]
 name = "mrrp-dbus"
 version = "0.1.0"
+dependencies = [
+ "mrrp-core",
+ "mrrp-sys",
+ "zbus",
+]
 
 [[package]]
 name = "mrrp-greetd"
@@ -2514,6 +2519,7 @@ dependencies = [
  "drm 0.15.0",
  "input",
  "landlock",
+ "libc",
  "libseat",
  "mrrp-core",
  "mrrp-sys",
@@ -2549,6 +2555,7 @@ dependencies = [
  "libc",
  "mrrp-sys",
  "rustix 1.1.6",
+ "x11rb",
 ]
 
 [[package]]

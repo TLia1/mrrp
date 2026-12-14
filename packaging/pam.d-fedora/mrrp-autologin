@@ -1,0 +1,23 @@
+#%PAM-1.0
+# Logs the user in [autologin] of mrrp.toml in without a password. Only root
+# can start it. An account that has expired stays out.
+auth        required    pam_env.so
+auth        required    pam_permit.so
+# The passphrase of an encrypted disk, if there is one, opens the keyring.
+-auth       optional    pam_systemd_loadkey.so
+-auth       optional    pam_gnome_keyring.so
+-auth       optional    pam_kwallet5.so
+account     required    pam_nologin.so
+account     include     password-auth
+# Nobody is there to type a new one.
+password    required    pam_deny.so
+session     required    pam_selinux.so close
+session     required    pam_loginuid.so
+# What comes after this one runs as the user, for SELinux too.
+session     required    pam_selinux.so open
+session     optional    pam_keyinit.so force revoke
+session     required    pam_namespace.so
+session     include     password-auth
+-session    optional    pam_gnome_keyring.so auto_start
+-session    optional    pam_kwallet5.so auto_start
+session     include     postlogin

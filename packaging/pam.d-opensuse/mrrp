@@ -1,0 +1,18 @@
+#%PAM-1.0
+# For openSUSE. pam-config writes the common-* files. The keyrings that it
+# puts there are only for the display managers it knows.
+auth        requisite   pam_nologin.so
+auth        substack    common-auth
+-auth       optional    pam_gnome_keyring.so
+-auth       optional    pam_kwallet5.so
+account     include     common-account
+password    substack    common-password
+-password   optional    pam_gnome_keyring.so use_authtok
+-session    required    pam_selinux.so close
+session     required    pam_loginuid.so
+# What comes after this one runs as the user, for SELinux too.
+-session    required    pam_selinux.so open
+session     optional    pam_keyinit.so force revoke
+session     include     common-session
+-session    optional    pam_gnome_keyring.so auto_start
+-session    optional    pam_kwallet5.so auto_start

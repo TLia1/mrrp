@@ -13,6 +13,15 @@ use crate::session::SessionId;
 /// Where the daemon listens.
 pub const SOCKET: &str = "/run/mrrp/control.sock";
 
+/// Belongs to the user that `mrrp-dbus` runs as, which asks in the name of
+/// others. systemd makes it when the program starts, and only root can make
+/// folders there.
+pub const FRONT_END: &str = "/run/mrrp-dbus";
+
+/// Where desktops find the seat on D-Bus, and the variable that tells them.
+pub const SEAT_PATH: &str = "/org/freedesktop/DisplayManager/Seat0";
+pub const SEAT_PATH_VARIABLE: &str = "XDG_SEAT_PATH";
+
 /// More sessions than this are left out of a [`Status`], which has to fit in
 /// one message.
 pub const MOST_SESSIONS: usize = 16;
@@ -27,6 +36,9 @@ pub enum Request {
     Reload,
     /// Begin anew with the login screen, also if somebody is looking at it.
     RestartGreeter,
+    /// Go to the login screen if this user could ask for that. Only the
+    /// program behind [`FRONT_END`] is believed when it says who asks.
+    LoginScreenFor { uid: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

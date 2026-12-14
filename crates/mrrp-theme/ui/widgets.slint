@@ -201,14 +201,14 @@ export component LoginCard inherits Rectangle {
         Text {
             // So that nothing moves when there is something to say.
             min-height: 20px;
-            text: Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock && field.asks ? "Caps Lock is on" : "";
+            text: Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock && field.asks ? @tr("Caps Lock is on") : "";
             color: Mrrp.phase == Phase.failed ? Style.alarm : Style.ink.with-alpha(85%);
             font-size: 14px;
             horizontal-alignment: center;
             wrap: word-wrap;
         }
         Text {
-            text: "Caps Lock is on";
+            text: @tr("Caps Lock is on");
             visible: Mrrp.caps-lock && field.asks && Mrrp.message != "";
             color: Style.ink.with-alpha(75%);
             font-size: 14px;
@@ -235,7 +235,7 @@ export component CleanButton inherits Action {
     callback changed();
 
     visible: Mrrp.can-start-clean;
-    text: Mrrp.clean ? "Without your shell's settings" : "Try without your shell's settings";
+    text: Mrrp.clean ? @tr("Without your shell's settings") : @tr("Try without your shell's settings");
     chosen: Mrrp.clean;
     clicked => {
         Mrrp.clean = !Mrrp.clean;
@@ -274,7 +274,7 @@ component PowerButton inherits Action {
     in property <PowerAction> action;
     property <bool> is-sure;
 
-    text: root.is-sure ? root.name + " now?" : root.name;
+    text: root.is-sure ? @tr("{} now?", root.name) : root.name;
     chosen: root.is-sure;
     ink: root.is-sure ? Style.alarm : Style.ink;
     clicked => {
@@ -297,20 +297,20 @@ export component PowerButtons inherits HorizontalLayout {
     width: self.preferred-width;
     spacing: 8px;
     if Mrrp.can-suspend: PowerButton {
-        name: "Suspend";
+        name: @tr("Suspend");
         action: PowerAction.suspend;
     }
     if Mrrp.can-hibernate: PowerButton {
-        name: "Hibernate";
+        name: @tr("Hibernate");
         action: PowerAction.hibernate;
     }
     if Mrrp.can-restart: PowerButton {
-        name: "Restart";
+        name: @tr("Restart");
         action: PowerAction.restart;
         is-final: true;
     }
     if Mrrp.can-power-off: PowerButton {
-        name: "Shut down";
+        name: @tr("Shut down");
         action: PowerAction.power-off;
         is-final: true;
     }

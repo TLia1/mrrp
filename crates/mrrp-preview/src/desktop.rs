@@ -270,7 +270,7 @@ impl Desktop {
         }
         if let Some(file) = &self.data {
             match MadeUp::load(Some(file)) {
-                Ok(data) => self.play = Play::new(data),
+                Ok(data) => self.play = Play::new(data, self.play.words()),
                 Err(e) => eprintln!("{e}"),
             }
         }

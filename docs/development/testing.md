@@ -16,7 +16,7 @@ Decisions are tested as pure functions in milliseconds, pictures as images, and 
 
 A gap of 10 ms is visible to the eye and invisible to a screenshot. The scenarios therefore run a small monitor in the VM. Every 0.4 ms it asks the kernel which framebuffer is on screen and which VT is active, and it logs each change. A scenario fails if a sample shows no framebuffer, or the console's, where a picture was expected. `/sys/kernel/debug/dri/0/framebuffer` says which program has made a framebuffer.
 
-The monitor runs as a real-time thread. If it has not looked for 10 ms all the same, the scenario fails too, because a gap may have gone unnoticed. It cannot see what a program has painted into its framebuffer: a black picture by Mango counts as a picture.
+The monitor runs as a real-time thread. If it has not looked for 10 ms all the same, the scenario fails too, because a gap may have gone unnoticed. "Nobody has looked for 14 ms" therefore says that the computer was busy: run that scenario again. The monitor cannot see what a program has painted into its framebuffer: a black picture by Mango counts as a picture.
 
 The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DROP_MASTER`). The first process to open it becomes master, and the greeter could not draw.
 
@@ -30,6 +30,10 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `shells` | Variables from `/etc/profile`, `~/.profile` and the shell's own file reach the desktop with every installed shell; a shell that fails keeps nobody out |
 | `choose-session` | The sessions that are installed and not hidden are offered, and user and session are remembered |
 | `wrong-password` | The message appears within 50 ms, the next attempt waits for PAM's delay, `pam_faillock` has one record |
+| `dbus` | "Switch user" on D-Bus: the bus starts `mrrp-dbus`, the user in front gets the login screen, nobody else does, and it is gone after 30 s |
+| `keyring` | An autologin opens GNOME's keyring with the passphrase of the disk if that is the password too, and works without one |
+| `distributions` | The PAM files for Debian, Fedora and openSUSE take the right password and not a wrong one, do an autologin, and nothing in them is unknown to PAM. Copies stand in for what those have in their shared files |
+| `fingerprint` | Another method waits beside the password. The wrong finger is refused and the right one logs in, the password still works and ends the wait, and without PAM rules for it nothing changes. A script stands in for the reader |
 | `abandon` | Choosing another user ends the first worker and leaves no `pam_faillock` record |
 | `exit-at-once`, `crash-late` | The login screen is back and says why |
 | `logout`, `log-in-again` | The right VT is in front, the greeter comes and goes |
@@ -40,6 +44,7 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `daemon-kill`, `daemon-restart`, `daemon-stop-start` | The session never notices, twice in a row, and its later end is still seen. `daemon-kill` and `worker-kill` do the same to a session that has only just started, or only just drawn something |
 | `worker-kill` | The desktop goes on, also when the daemon is killed after the worker, and the login screen comes when it ends |
 | `broken-service` | A text login on tty1 after five failures |
+| `x11-session` | An X11 session gets a server that runs as the user and has a key. It reads the files that X11 desktops expect, and ends with its desktop, with its server, and when somebody ends it. The next one works |
 | `graphical-login` | The first frame of the graphical login screen comes within 400 ms of its start. A wrong password, a right one, a session that ends at once and a logout each leave it ready for the next login |
 | `accent` | A password with a dead key and a Latin-9 keyboard (`pêche`) is accepted |
 | `vt-switches` | 50 switches away and back, half of them as fast as the kernel can. It is the same greeter, with the same number of open files, and it takes the password |
@@ -48,6 +53,7 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `hanging-greeter`, `crashing-greeter` | The default theme, then the text greeter takes over and lets the user in |
 | `themes` | The theme from `mrrp.toml` is shown in its sandbox, mistakes in its options are in the journal, Ctrl+Alt+Backspace brings the default theme for one login, and `mrrp theme apply` changes one name |
 | `broken-theme`, `no-fonts` | The login screen is there at once, with the default theme or the built-in font, and takes the password |
+| `language` | The login screen is in the language of `/etc/locale.conf`: PAM's question, Mrrp's texts, and what the theme has translated |
 | `frozen-theme` | A theme that hangs from the start or after a key press is replaced by the default one within 20 s |
 | `power` | The login screen's buttons do what `greeter.power` allows, and nothing else |
 | `greeter-command` | A greetd greeter logs in with a wrong and a right password, and the default theme replaces one that fails |

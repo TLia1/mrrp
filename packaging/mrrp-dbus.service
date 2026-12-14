@@ -1,0 +1,42 @@
+[Unit]
+Description=Mrrp's answers to "Switch user" on D-Bus
+# The bus starts it when a desktop asks. Without Mrrp there is nobody to ask.
+Requisite=mrrp.service
+After=mrrp.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.DisplayManager
+ExecStart=/usr/lib/mrrp/mrrp-dbus
+User=mrrp-dbus
+# Its owner is how mrrpd knows who may ask in the name of others.
+RuntimeDirectory=mrrp-dbus
+RuntimeDirectoryMode=0700
+
+# Two sockets are all that it needs: the bus and mrrpd's.
+CapabilityBoundingSet=
+IPAddressDeny=any
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077

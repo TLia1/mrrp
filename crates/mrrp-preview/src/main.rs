@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use mrrp_core::config::{Options, Problem, Severity, from_argument};
+use mrrp_core::session::Locale;
 use mrrp_theme::{Fonts, Monitor, Source, Windows};
 
 use made_up::{MadeUp, Moment, Play};
@@ -45,6 +46,9 @@ struct Arguments {
     /// How many monitors there are
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3))]
     monitors: u8,
+    /// Show it in another language, such as fr, as far as it is translated
+    #[arg(long, value_name = "NAME")]
+    language: Option<String>,
     /// What the login screen is in the middle of
     #[arg(long, value_enum, default_value_t = Moment::Prompt)]
     moment: Moment,
@@ -97,9 +101,10 @@ fn screenshot(mut stage: Stage, play: &mut Play, windows: &Windows, file: &Path)
 }
 
 fn run(arguments: Arguments) -> Result<bool, String> {
-    let source = Source::named(&arguments.theme)?;
+    let language = arguments.language.as_deref().map(Locale::from_name).unwrap_or_default();
+    let source = Source::named(&arguments.theme)?.speaking(&language);
     let options: Options = arguments.options.into_iter().map(|(name, setting)| (name, *setting)).collect();
-    let mut play = Play::new(MadeUp::load(arguments.data.as_deref())?);
+    let mut play = Play::new(MadeUp::load(arguments.data.as_deref())?, source.words());
     play.go_to(arguments.moment);
     if arguments.notice {
         play.toggle_notice();
@@ -108,7 +113,7 @@ fn run(arguments: Arguments) -> Result<bool, String> {
     fonts.install().map_err(|e| e.to_string())?;
     let windows = Windows::install().map_err(|e| e.to_string())?;
     let monitor = Monitor { width: arguments.size.0, height: arguments.size.1, scale: arguments.scale };
-    let stage = Stage::new(windows.clone(), &source, options, monitor, arguments.monitors.into());
+    let stage = Stage::new(windows.clone(), &source, language, options, monitor, arguments.monitors.into());
     match &arguments.screenshot {
         Some(file) => screenshot(stage, &mut play, &windows, file),
         None => desktop::show(stage, play, arguments.data).map(|()| true),
@@ -131,6 +136,14 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    #[test]
+    fn the_manual_has_every_option() {
+        let page = include_str!("../../../packaging/man/mrrp-preview.1").replace('\\', "");
+        for argument in Arguments::command().get_arguments().filter_map(clap::Arg::get_long) {
+            assert!(page.contains(&format!("--{argument}")), "the manual does not have --{argument}");
+        }
+    }
 
     #[test]
     fn the_arguments_are_consistent() {

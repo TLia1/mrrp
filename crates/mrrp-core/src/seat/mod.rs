@@ -5,13 +5,14 @@
 //! `tests` can play every order of events there is. `mrrpd` tells a [`Seat`]
 //! what has happened and does what it answers.
 
+mod beside;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, DefaultSession, Environment, PowerAction};
+use crate::config::{Config, DefaultSession, Environment, Method, PowerAction};
 use crate::control::{self, Answer, Request, Role, Status};
 use crate::message::{
     FromGreeter, FromWorker, GreeterKind, Here, Login, Running, SessionState, ToGreeter, ToWorker, VERSION, Wanted,
@@ -129,6 +130,13 @@ pub enum Action {
         attempt: Option<u32>,
         login: Login,
     },
+    /// Start a worker that tries another method for the same attempt.
+    StartMethod {
+        worker: WorkerId,
+        attempt: u32,
+        method: Method,
+        login: Login,
+    },
     TellGreeter(ToGreeter),
     TellWorker(WorkerId, ToWorker),
     /// From now on this worker goes on without the daemon. See to it that the
@@ -197,6 +205,8 @@ pub struct Rules {
     pub power: Vec<PowerAction>,
     /// The login screen is a program that Mrrp has not written.
     pub foreign: bool,
+    /// What a user may do instead of typing the password.
+    pub methods: Vec<Method>,
 }
 
 /// Who logs in without a password.
@@ -231,6 +241,7 @@ impl From<&Config> for Rules {
             }),
             power: config.greeter.power.clone(),
             foreign: config.greeter.command.is_some(),
+            methods: config.users.beside_password.clone(),
         }
     }
 }
@@ -313,6 +324,8 @@ pub struct Seat {
     is_vt_untouched: bool,
     /// An attempt that waits for `not_before`.
     postponed: Option<Attempt>,
+    /// What else the one that is under way accepts.
+    methods: Vec<beside::Beside>,
     /// No attempt begins before this: PAM's delay after a wrong password.
     not_before: Instant,
     switch: Option<Switch>,
@@ -453,6 +466,8 @@ enum Stage {
     Unknown,
     /// PAM is asking questions.
     Authenticating,
+    /// So it does here, for another method.
+    Beside,
     /// PAM is content. A VT is being looked for.
     Accepted,
     /// PAM opens the session, while the login screen says goodbye.
@@ -543,6 +558,7 @@ impl Seat {
             splash: if splash { Splash::Unknown } else { Splash::Gone },
             is_vt_untouched: true,
             postponed: None,
+            methods: Vec::new(),
             not_before: now,
             switch: None,
             failure: None,
@@ -647,6 +663,7 @@ impl Seat {
         stages
             .chain(self.switch.as_ref().map(|switch| switch.ask_at))
             .chain(self.postponed.as_ref().filter(|_| !self.is_waiting_for_splash()).map(|_| self.not_before))
+            .chain(self.method_due())
             .chain(self.greeter_due)
             .chain(self.greeter.as_ref().and_then(Greeter::deadline))
             .chain(self.idle_until())
@@ -670,6 +687,7 @@ impl Seat {
         {
             self.begin(attempt);
         }
+        self.start_methods();
         if self.switch.as_ref().is_some_and(|switch| self.now >= switch.ask_at) {
             self.ask_for_switch();
         }
@@ -1131,6 +1149,7 @@ impl Seat {
             | Stage::Settling { .. } => Some(id),
             Stage::Greeter
             | Stage::Unknown
+            | Stage::Beside
             | Stage::Running { .. }
             | Stage::Orphan { .. }
             | Stage::Ended { .. }
@@ -1174,7 +1193,9 @@ impl Seat {
         self.postpone(Attempt { number: None, login: Login { user, session, environment, allow_root } });
     }
 
-    fn begin(&mut self, Attempt { number, login }: Attempt) {
+    fn begin(&mut self, attempt: Attempt) {
+        self.plan_methods(&attempt);
+        let Attempt { number, login } = attempt;
         let worker = self.new_worker(Stage::Authenticating, number.is_none());
         if number.is_none() {
             self.log(format!("logging {} in without a password", login.user));
@@ -1188,6 +1209,7 @@ impl Seat {
     /// is the only way that leaves no trace in `pam_faillock`.
     fn abandon_attempt(&mut self) {
         self.postponed = None;
+        self.end_methods();
         if let Some(id) = self.attempt()
             && self.stage(id) == Some(Stage::Authenticating)
         {
@@ -1229,10 +1251,13 @@ impl Seat {
             (_, Stage::Unknown) => {}
             // The other process that it speaks of is not the seat's business.
             (FromWorker::Started, _) => {}
+            (message, Stage::Beside) => self.on_method(id, message),
             (FromWorker::Denied { retry_after_ms }, Stage::Authenticating) => {
                 self.log(format!("login refused, the next attempt waits {retry_after_ms} ms"));
-                self.not_before = self.now + Duration::from_millis(retry_after_ms.into());
+                self.not_before = self.not_before.max(self.now + Duration::from_millis(retry_after_ms.into()));
                 self.set_stage(id, Stage::Closing { vt: None });
+                // The login screen begins another attempt.
+                self.end_methods();
             }
             (FromWorker::Accepted { user, uid, session, running }, Stage::Authenticating) => {
                 self.on_accepted(id, Who { user, uid, session }, running);
@@ -1249,6 +1274,7 @@ impl Seat {
                 self.log(format!("the login screen did not start: {reason}"));
             }
             (FromWorker::Failed { reason }, Stage::Authenticating | Stage::Opening { .. }) => {
+                self.end_methods();
                 self.tell_failure(reason, Vec::new());
                 let vt = if let Stage::Opening { vt, .. } = stage { Some(vt) } else { None };
                 self.set_stage(id, Stage::Closing { vt });
@@ -1293,6 +1319,7 @@ impl Seat {
     }
 
     fn on_accepted(&mut self, id: WorkerId, who: Who, running: Option<Running>) {
+        self.end_methods();
         // logind may not have heard yet that a session is over, and takes one
         // for over when it only has no worker any more.
         let running = running
@@ -1357,9 +1384,11 @@ impl Seat {
             }
             Stage::Authenticating => {
                 self.log(format!("a worker ended in the middle of a login: {how}"));
+                self.end_methods();
                 self.not_before = self.now + CRASH_DELAY;
                 self.tell_failure(format!("The login process ended unexpectedly: {how}"), Vec::new());
             }
+            Stage::Beside => self.on_method_gone(id, how),
             Stage::Accepted => self.tell_failure(format!("The session was not started: {how}"), Vec::new()),
             Stage::Opening { vt, .. } | Stage::Switching { vt } => {
                 self.log(format!("a worker ended while it opened a session: {how}"));
@@ -1602,6 +1631,8 @@ impl Seat {
                 Ok(())
             }
             Request::RestartGreeter => self.restart_greeter(),
+            // The daemon has put the user there if it believes who asks.
+            Request::LoginScreenFor { .. } => Err("only mrrp-dbus may ask for somebody else".to_owned()),
         };
         self.act(Action::Answer(client, result.map_or_else(Answer::Refused, |()| Answer::Done)));
     }

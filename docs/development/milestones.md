@@ -1,6 +1,6 @@
 # Milestones
 
-The steps of each milestone in the [roadmap](roadmap.md). M0 to M6 are built, and [M7](#m7--daily-driver) has begun. What M3, M4 and M7 ask for on the laptop is [still open](roadmap.md#risks).
+The steps of each milestone in the [roadmap](roadmap.md). All that can be built and tried in a VM is there, up to [M8](#m8--hardening-and-10). What M3, M4, M7 and M8 ask for on real computers, and from other people, is [still open](roadmap.md#what-is-left-for-10).
 
 The steps inside a milestone are in working order: each one can be tested before the next begins. "Watch out" lists what went wrong in the prototypes.
 
@@ -250,3 +250,18 @@ From a display manager that works for one person to one that strangers can trust
 10. Run the checklist on at least three machines: a recent laptop, an older desktop, and one with a HiDPI screen.
 
 **Done when** every machine in the list passes, the review's findings are fixed, and a theme author who has never seen the code has made a theme from the guide alone.
+
+Steps 1 to 6 and 8 are done, and tried in the VM. So are the PAM files of step 7, with copies of what the other distributions have in their shared files. Open are SELinux, for which there are rules that nobody has compiled, and steps 9 and 10. There are [notes for the reviewer](review.md).
+
+**Watch out**
+
+- A system call that is not on the greeter's list must fail with `ENOSYS`, not end the process: a library that tries a new one first then takes the old one. After an update of Slint, libinput or the C library, look for refusals in the journal.
+- Xorg does not need root if logind gives it the devices, and logind does that only for the VT that the server keeps as its terminal. Hence `-keeptty`. Its standard input is the VT for another reason: many distributions have a script in front of Xorg that lets only people at the console in.
+- `pam_fprintd` in the password's own rules makes people wait for the reader before they can type. `mrrp doctor` says so.
+- A method beside the password needs a worker of its own: a PAM module that waits for a finger cannot be interrupted, only killed.
+- sd-bus replaces the text of an `AccessDenied` error with its own. What a user should read has to go out under another name.
+- The kernel keeps the passphrase of the disk for a few minutes only. An autologin that comes later finds the keyring closed.
+- `@include` in a PAM file is an addition of Debian's. Any other libpam takes it for a broken line and refuses everyone.
+- Half of a setting from one file and half from another is worse than either. Where distributions put the locale in different files, the first one that says anything counts.
+- `cargo xtask test distributions` cannot see what `pam_selinux.so` does: there is no SELinux in the VM.
+- Not done: KWallet was not tried, and the German, Spanish and French texts have not been read by anybody who speaks these languages from birth.

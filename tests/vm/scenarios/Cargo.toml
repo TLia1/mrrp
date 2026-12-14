@@ -13,6 +13,7 @@ drm.workspace = true
 libc.workspace = true
 mrrp-sys.workspace = true
 rustix = { workspace = true, features = ["process"] }
+x11rb.workspace = true
 
 [lints]
 workspace = true

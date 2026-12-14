@@ -75,9 +75,14 @@ pub fn log_out(seat: &Seat) -> Result<()> {
 /// Types the password, and waits for nothing but the desktop's first picture.
 /// Returns when Enter was pressed.
 pub fn log_in_and_watch(seat: &Seat, monitor: &Monitor) -> Result<Instant> {
+    log_in_to(DESKTOP, seat, monitor)
+}
+
+/// The same for a desktop whose pictures are by another program.
+pub fn log_in_to(painter: &str, seat: &Seat, monitor: &Monitor) -> Result<Instant> {
     std::thread::sleep(REACTION);
     let start = seat.keyboard.type_text(&format!("{PASSWORD}\n"))?;
-    monitor.wait_for(DESKTOP)?;
+    monitor.wait_for(painter)?;
     Ok(start)
 }
 

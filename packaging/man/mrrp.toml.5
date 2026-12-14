@@ -1,0 +1,224 @@
+.TH MRRP.TOML 5 "" Mrrp "Mrrp Manual"
+.SH NAME
+mrrp.toml \- configuration of the Mrrp display manager
+.SH SYNOPSIS
+.I /etc/mrrp/mrrp.toml
+.br
+.I /etc/mrrp/conf.d/*.toml
+.SH DESCRIPTION
+The behaviour of the login screen and what can be set about its theme, in TOML.
+Every setting has a default, so neither file has to exist.
+Those in
+.I conf.d
+are read later, in the order of their names.
+Later files win setting by setting, and lists are replaced, not joined.
+.PP
+.B mrrp check
+finds mistakes, and
+.B systemctl reload mrrp
+applies a change to the next login screen.
+.PP
+A mistake keeps nobody from logging in.
+A setting with a wrong value is ignored and the rest of the file counts, and a file that is no TOML is skipped.
+The login screen says so in one line.
+.PP
+.I /usr/lib/mrrp/mrrp.toml
+has every setting with its default, to copy from. Mrrp does not read it.
+.SH SETTINGS
+.TP
+.BR version " = 1"
+The format of the file. The only setting outside of a section.
+.SS [greeter]
+.TP
+.BR theme " = \(dqdefault\(dq"
+The theme: the name of a folder in
+.I /etc/mrrp/themes
+or
+.IR /usr/share/mrrp/themes .
+.TP
+.BR renderer " = \(dqauto\(dq"
+What draws it.
+.B \(dqcpu\(dq
+is always the CPU.
+.B \(dqgpu\(dq
+is accepted, and does the same until there is another one.
+.TP
+.BR power " = [\(dqsuspend\(dq, \(dqrestart\(dq, \(dqpower\-off\(dq]"
+What is offered before anybody has logged in.
+There is also
+.BR \(dqhibernate\(dq .
+.TP
+.BR idle_exit " = 30"
+Seconds until a login screen goes away that nobody uses, while somebody is logged in.
+.TP
+.B command
+A login screen that was written for greetd, instead of a theme, as a list:
+.BR "[\(dqcage\(dq, \(dq\-s\(dq, \(dq\-\-\(dq, \(dqmy\-greeter\(dq]" .
+.SS [theme_options]
+What the theme offers.
+.B mrrp theme options
+shows the names, the types and the values.
+.SS [display]
+.TP
+.BR scale " = \(dqauto\(dq"
+How many pixels are one of the theme's own:
+.B \(dqauto\(dq
+or a number from 0.5 to 4.
+.TP
+.BR primary " = \(dqauto\(dq"
+The monitor with the password field, by the name of its connector, such as
+.BR \(dqeDP\-1\(dq .
+.I /sys/class/drm
+has the names.
+.TP
+.BR blank_after " = 300"
+Seconds without input until the monitors are switched off.
+0 is never.
+.SS [display.output.NAME]
+For one monitor, by the name of its connector.
+.TP
+.B mode
+Such as
+.BR \(dq2560x1440@144\(dq .
+Without a rate, it is the highest one.
+.TP
+.B scale
+As above, for this one only.
+.TP
+.BR enabled " = true"
+Whether it shows anything.
+.SS [cursor]
+.TP
+.BR theme " = \(dqdefault\(dq"
+An Xcursor theme.
+.TP
+.BR size " = 24"
+Its size in pixels.
+.SS [input]
+.TP
+.BR layouts " = \(dqsystem\(dq"
+The keyboard layouts.
+.B \(dqsystem\(dq
+is what
+.BR localectl (1)
+has set.
+A list such as
+.B [\(dqfr:latin9\(dq, \(dqus\(dq]
+has each with its variant after a colon.
+.TP
+.BR numlock " = \(dqkeep\(dq"
+.BR \(dqkeep\(dq ,
+.B \(dqon\(dq
+or
+.BR \(dqoff\(dq .
+.TP
+.BR repeat " = { delay = 400, rate = 30 }"
+A key that is held: milliseconds until it repeats, and times per second.
+.TP
+.BR tap_to_click " = true"
+Whether tapping a touchpad is a click.
+.SS [clock]
+Formats as in
+.BR strftime (3),
+in the language of the system.
+.TP
+.BR time " = \(dq%H:%M\(dq"
+.TQ
+.BR date " = \(dq%A %\-d %B\(dq"
+.SS [users]
+Who is in the list. Any name can be typed, and PAM decides who may log in.
+.TP
+.BR min_uid " = 1000"
+.TQ
+.BR max_uid " = 60513"
+Only users with a number in between are in the list.
+.TP
+.BR hide " = []"
+Names to leave out.
+.TP
+.BR hide_shells " = [\(dq/usr/bin/nologin\(dq, \(dq/usr/bin/false\(dq]"
+Users with one of these shells are left out.
+.TP
+.BR list " = \(dqauto\(dq"
+.B \(dqauto\(dq
+shows up to 7 users and otherwise nobody,
+.B \(dqalways\(dq
+all of them, and with
+.B \(dqnever\(dq
+the name has to be typed.
+.TP
+.BR remember " = true"
+Select the last user, and each user's last session.
+.TP
+.BR allow_root " = false"
+Whether root may log in here.
+.TP
+.BR beside_password " = []"
+What works at the same time as the password.
+.B [\(dqfingerprint\(dq]
+needs fprintd and a finger that it knows, see
+.BR fprintd\-enroll (1),
+and goes by
+.IR /etc/pam.d/mrrp\-fingerprint .
+Another name goes by the file with that one.
+A finger opens no keyring.
+.SS [sessions]
+.TP
+.BR default " = \(dq@last\(dq"
+The session that is selected: the last one of the user, or the name of a file in
+.I /usr/share/wayland\-sessions
+without its
+.IR .desktop .
+One in
+.I /usr/share/xsessions
+has
+.B x11:
+in front.
+.TP
+.BR hide " = []"
+Sessions that are not offered.
+.TP
+.BR environment " = \(dqlogin\-shell\(dq"
+Where the variables of the session come from.
+.B \(dqlogin\-shell\(dq
+reads
+.IR /etc/profile ,
+.I ~/.profile
+and what the user's own shell reads at a login,
+.B \(dqprofile\(dq
+only the first two, and
+.B \(dqclean\(dq
+nothing.
+.TP
+.BR reuse " = true"
+Logging in again returns to the session that is running.
+.TP
+.BR start_timeout " = 30"
+Seconds until the login screen comes back if the session draws nothing.
+The session goes on.
+0 waits forever.
+.SS [autologin]
+.TP
+.B user
+Who is logged in without a password.
+.TP
+.B session
+With which session. Without this, it is the last one of the user.
+.TP
+.BR again " = false"
+After each logout too, not only once after the computer was started.
+.SH EXAMPLE
+.nf
+[greeter]
+theme = "side\-panel"
+
+[theme_options]
+accent = "#cba6f7"
+
+[input]
+layouts = ["fr:latin9", "us"]
+.fi
+.SH SEE ALSO
+.BR mrrp (1),
+.BR mrrp\-theme (5),
+.BR mrrpd (8)

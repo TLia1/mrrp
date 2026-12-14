@@ -33,10 +33,11 @@ const LOOK_EVERY: Duration = Duration::from_micros(400);
 const BLINK: Duration = Duration::from_millis(10);
 
 /// What these programs draw is a picture. All else is the kernel's console.
-const PAINTERS: [&str; 3] = [SPLASH, GREETER, DESKTOP];
+const PAINTERS: [&str; 4] = [SPLASH, GREETER, DESKTOP, X_SERVER];
 pub const SPLASH: &str = "plymouthd";
 pub const GREETER: &str = "mrrp-greeter";
 pub const DESKTOP: &str = "mango";
+pub const X_SERVER: &str = "Xorg";
 
 struct Card(File);
 

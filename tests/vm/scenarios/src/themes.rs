@@ -8,7 +8,7 @@ use anyhow::{Result, bail, ensure};
 
 use crate::graphical::{count, greeter, is_gone, is_replaced, log_in, log_out, ready, start};
 use crate::keyboard::{ALT, BACKSPACE, CTRL};
-use crate::seat::{Seat, configure, configure_desktop, processes, run, wait_for, wait_longer};
+use crate::seat::{Seat, configure, configure_desktop, no_user_session, processes, run, wait_for, wait_longer};
 
 const THEMES: &str = "/etc/mrrp/themes";
 const MRRP_TOML: &str = "/etc/mrrp/mrrp.toml";
@@ -58,6 +58,7 @@ pub fn themes() -> Result<()> {
 
     let status = fs::read_to_string(format!("/proc/{first}/status"))?;
     ensure!(status.contains("NoNewPrivs:\t1"), "the login screen is not locked in:\n{status}");
+    ensure!(status.contains("Seccomp:\t2"), "the login screen may make any system call:\n{status}");
     ensure!(count("sandbox")? == 0, "the sandbox is not complete");
     println!("ok: the login screen is in its sandbox");
 
@@ -175,6 +176,38 @@ pub fn no_fonts() -> Result<()> {
     log_in(&seat)?;
     ensure!(count("the theme is default")? == 1 && self::greeter()? == greeter, "the greeter has been replaced");
     println!("ok: without fonts, the login screen has its own");
+    Ok(())
+}
+
+/// A theme that types the password by itself, if all that it can read is in
+/// French: what it has translated, Mrrp's own text for it, and the question.
+pub fn language() -> Result<()> {
+    configure_desktop()?;
+    let pressed = r#"
+        if Mrrp.prompt == "Mot de passe" && @tr("Restart") == "Redémarrer" && @tr("Open sesame") == "Sésame" {
+            Mrrp.submit("mrrp");
+        }
+    "#;
+    write_theme("french", &theme("", pressed, ""))?;
+    let folder = Path::new(THEMES).join("french/lang");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("fr.po"), "msgid \"Open sesame\"\nmsgstr \"Sésame\"\n")?;
+    configure("[greeter]\ntheme = \"french\"\n")?;
+
+    let seat = start()?;
+    let first = greeter()?;
+    std::thread::sleep(crate::graphical::REACTION);
+    seat.keyboard.type_text("x")?;
+    std::thread::sleep(2 * crate::graphical::REACTION);
+    ensure!(greeter()? == first && no_user_session()?, "somebody speaks French here");
+    fs::write("/etc/locale.conf", "LANG=fr_FR.UTF-8\n")?;
+    run("systemctl", &["restart", "mrrp.service"])?;
+    wait_for("another login screen", || is_replaced(first))?;
+    wait_for("it is ready", journal_ends_ready)?;
+    std::thread::sleep(crate::graphical::REACTION);
+    seat.keyboard.type_text("x")?;
+    seat.desktop()?;
+    println!("ok: the login screen speaks the language of the system, and so does its theme");
     Ok(())
 }
 

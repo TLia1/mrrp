@@ -18,6 +18,7 @@ Rust (rustup picks the version), and these libraries with their headers:
 | --- | --- |
 | Arch | `pam`, `seatd`, `libinput`, `libxkbcommon`, `systemd-libs`, `fontconfig` |
 | Debian, Ubuntu | `libpam0g-dev`, `libseat-dev`, `libinput-dev`, `libxkbcommon-dev`, `libudev-dev`, `libfontconfig-dev` |
+| Fedora, openSUSE | `pam-devel`, `pkgconfig(libseat)`, `pkgconfig(libinput)`, `pkgconfig(xkbcommon)`, `pkgconfig(libudev)`, `pkgconfig(fontconfig)`: `dnf` and `zypper` take these names, in quotation marks |
 
 For the virtual machine, you also need QEMU, `zstd`, the static C library (part of `glibc` on Arch) and access to `/dev/kvm`. The scenarios log in to Mango, so it must be installed. Nothing here needs root, and nothing is installed.
 
@@ -59,7 +60,7 @@ cargo xtask lint && cargo test --workspace && cargo xtask golden
 
 The last one compares the bundled themes with the pictures in `tests/golden`. If they were meant to change, `cargo xtask golden --update` draws them anew.
 
-The scenarios that run in the VM are not in CI. All of them take 14 minutes, and a name after the command runs only [that one](testing.md#scenarios):
+The scenarios that run in the VM are not in CI. All of them take 16 minutes, and a name after the command runs only [that one](testing.md#scenarios):
 
 ```bash
 cargo xtask test
@@ -77,7 +78,7 @@ Comments in the code name the document that explains more, and its section: `(do
 | `cargo xtask deps` | M0 | Checks `mrrpd`'s dependencies against the allow-list |
 | `cargo xtask golden [--update]` | M5 | Renders the bundled themes and compares them with stored images |
 | `cargo xtask memory` | M6 | Checks the memory budget, and the daemon's growth over 200 logins. Takes 6 minutes |
-| `cargo xtask dist` | M7 | Builds what the two packages install, and lays it out in `target/dist` |
+| `cargo xtask dist [--for DISTRIBUTION]` | M7 | Builds what the two packages install, and lays it out in `target/dist`. With the PAM files for Arch, or for `debian`, `fedora` or `opensuse` |
 
 - `vm` opens the VM's screen in a window. `--shell` puts a root shell in the terminal instead, and with `--window` you get both. `exit` ends the VM, and Ctrl+A X does when it hangs.
 - `--gpu` gives the VM a graphics card with OpenGL, drawn by the host's GPU.
@@ -115,14 +116,14 @@ mrrp/
 │   ├── mrrp-core/          # config, session files, layouts, messages, seat state machine; no unsafe
 │   ├── mrrp-sys/           # PAM, VTs, signalfd, pidfd, descriptor store
 │   ├── mrrpd/              # daemon, worker, text greeter; also builds mrrp-exec
-│   ├── mrrp-theme/         # Slint loader, @mrrp interface, options, image scaling
+│   ├── mrrp-theme/         # Slint loader, @mrrp interface, options, translations, image scaling
 │   ├── mrrp-greeter/       # KMS output, input, sandbox
 │   ├── mrrp-preview/       # a theme in a desktop window, screenshots
 │   ├── mrrp-cli/           # the `mrrp` command, and the template for new themes
 │   ├── mrrp-greetd/        # bridge for foreign greeters
 │   └── mrrp-dbus/          # org.freedesktop.DisplayManager front end
 ├── themes/                 # bundled themes: default, side-panel, penumbra
-├── packaging/              # unit, PAM files, sysusers, tmpfiles, PKGBUILD and its install script
+├── packaging/              # units, PAM files, D-Bus and SELinux rules, manual pages, PKGBUILD
 ├── fuzz/                   # fuzz targets, a workspace of its own
 ├── xtask/                  # cargo xtask vm | test | lint | deps | golden | memory | dist
 ├── tests/
@@ -135,7 +136,7 @@ mrrp/
 └── docs/                   # what you are reading; docs/README.md has the index
 ```
 
-A crate gets its dependencies in the milestone that first uses them. These are the ones planned:
+These are the ones that matter:
 
 | Crate | Main dependencies |
 | --- | --- |
@@ -147,7 +148,7 @@ A crate gets its dependencies in the milestone that first uses them. These are t
 | `mrrp-preview` | `mrrp-theme`, `winit`, `softbuffer`, `clap` |
 | `mrrp-cli` | `mrrp-core`, `mrrp-sys`, `mrrp-theme`, `clap`, `serde_json` |
 | `mrrp-greetd` | `mrrp-core`, `mrrp-sys`, `greetd_ipc`, `serde_json` |
-| `mrrp-dbus` | `zbus` |
+| `mrrp-dbus` | `mrrp-core`, `mrrp-sys`, `zbus` |
 
 The previewer does not use Slint's own winit backend: that would bring another renderer and the desktop's scale. It draws with the greeter's code and only puts the result in a window.
 

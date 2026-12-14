@@ -1,0 +1,128 @@
+# Mrrp in Spanish. docs/themes.md, "Translations", says how to add a language.
+msgid ""
+msgstr ""
+"Language: es\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+#. PAM's question, without its colon
+msgid "Password"
+msgstr "Contraseña"
+
+#. Asks for the name of a user that is not in the list
+msgid "Name"
+msgstr "Nombre"
+
+#. In the list of users: somebody who is not in it
+msgid "Other…"
+msgstr "Otro usuario…"
+
+msgid "Wrong name or password."
+msgstr "Nombre o contraseña incorrectos."
+
+#. What was typed as a password or name
+msgid "That is too long."
+msgstr "Es demasiado largo."
+
+msgid "No session is installed. Ctrl+Alt+F3 may have a text login."
+msgstr "No hay ninguna sesión instalada. Ctrl+Alt+F3 puede tener un inicio de sesión en texto."
+
+#. The name of a session
+msgid "Starting {}…"
+msgstr "Iniciando {}…"
+
+#. The name of a user, at an automatic login
+msgid "Logging {} in. Esc stops it."
+msgstr "Iniciando la sesión de {}. Esc la cancela."
+
+msgid "root cannot log in here"
+msgstr "root no puede iniciar sesión aquí"
+
+#. A user, and why not
+msgid "{} was not logged in automatically: {}"
+msgstr "No se inició automáticamente la sesión de {}: {}"
+
+#. Why somebody was not logged in automatically
+msgid "PAM refuses it"
+msgstr "PAM lo rechaza"
+
+#. Why somebody was not logged in automatically
+msgid "the password has expired"
+msgstr "la contraseña ha caducado"
+
+msgid "There is no room for another session: {}"
+msgstr "No hay sitio para otra sesión: {}"
+
+msgid "The login process ended unexpectedly: {}"
+msgstr "El proceso de inicio de sesión terminó de forma inesperada: {}"
+
+msgid "The session was not started: {}"
+msgstr "No se inició la sesión: {}"
+
+msgid "The session has just ended."
+msgstr "La sesión acaba de terminar."
+
+msgid "The session has shown nothing for {} s. It is still running."
+msgstr "La sesión no ha mostrado nada en {} s. Sigue en marcha."
+
+msgid "The session has shown nothing for {} s. It is still running. Log in again to return to it."
+msgstr "La sesión no ha mostrado nada en {} s. Sigue en marcha. Vuelva a iniciar sesión para regresar a ella."
+
+msgid "The screen did not change to the new session."
+msgstr "La pantalla no cambió a la nueva sesión."
+
+msgid "The screen did not change to the running session."
+msgstr "La pantalla no cambió a la sesión en marcha."
+
+#. And why it is
+msgid "This is the default theme: {}."
+msgstr "Este es el tema predeterminado: {}."
+
+#. Its name, and what is wrong with it
+msgid "The theme {} cannot be used. {}"
+msgstr "No se puede usar el tema {}. {}"
+
+msgid "Caps Lock is on"
+msgstr "Bloq Mayús está activado"
+
+#. The session starts like that
+msgid "Without your shell's settings"
+msgstr "Sin la configuración de su shell"
+
+#. A button, after a session that has failed
+msgid "Try without your shell's settings"
+msgstr "Probar sin la configuración de su shell"
+
+#. A button that was pressed once: "Restart now?"
+msgid "{} now?"
+msgstr "¿{} ahora?"
+
+msgid "Suspend"
+msgstr "Suspender"
+
+msgid "Hibernate"
+msgstr "Hibernar"
+
+msgid "Restart"
+msgstr "Reiniciar"
+
+msgid "Shut down"
+msgstr "Apagar"
+
+msgid "Signing in…"
+msgstr "Iniciando sesión…"
+
+msgid "Sign-in failed. Please try again."
+msgstr "No se pudo iniciar la sesión. Inténtelo de nuevo."
+
+msgid "Restart computer?"
+msgstr "¿Reiniciar el equipo?"
+
+msgid "Shut down computer?"
+msgstr "¿Apagar el equipo?"
+
+msgid "OK"
+msgstr "Aceptar"
+
+msgid "Cancel"
+msgstr "Cancelar"

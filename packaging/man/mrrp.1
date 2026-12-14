@@ -1,0 +1,182 @@
+.TH MRRP 1 "" Mrrp "Mrrp Manual"
+.SH NAME
+mrrp \- manage the Mrrp display manager
+.SH SYNOPSIS
+.B mrrp check
+.RI [ FILE ]
+.br
+.B mrrp doctor
+.br
+.B mrrp status
+.br
+.B mrrp switch
+.RI [ SESSION ]
+.br
+.B mrrp log
+.br
+.B mrrp reload
+.br
+.B mrrp restart\-greeter
+.br
+.B mrrp theme list
+.br
+.B mrrp theme apply
+.I NAME
+.br
+.B mrrp theme options
+.RI [ THEME ]
+.br
+.B mrrp theme new
+.I THEME
+.br
+.B mrrp theme preview
+.I THEME
+.RI [ ARGUMENTS ...]
+.br
+.B mrrp import\-sddm
+.SH DESCRIPTION
+Mrrp shows the login screen of this computer and starts the desktops.
+.B mrrp
+looks after that: it finds mistakes, shows what is running and changes the theme.
+It reads files with the code of the login screen, so the two agree about what a file means.
+.SH COMMANDS
+.TP
+.BR check " [\fIFILE\fR]"
+Look for mistakes in the configuration and the theme, and print all of them.
+With
+.IR FILE ,
+check only that one, for example before it goes to
+.IR /etc/mrrp .
+Fails if a setting has no effect because of a mistake, not if there are only warnings.
+.TP
+.B doctor
+Look for anything on this computer that Mrrp needs and does not find, and say what to do about it.
+Changes nothing and needs no rights.
+Fails if something keeps somebody from logging in, or the login screen from working.
+.TP
+.B status
+Show who is logged in on which virtual terminal (VT), and the memory that Mrrp uses.
+A star marks the VT in front.
+Root sees every session, others their own.
+.TP
+.BR switch " [\fISESSION\fR]"
+Bring the login screen to the front, for somebody else to log in.
+The session that is in front goes on.
+Only its user and root may do this.
+With
+.IR SESSION ,
+the name that
+.B mrrp status
+shows, go to that one instead.
+.TP
+.B log
+Show the last login as a timeline, with the milliseconds since the password was entered, and what the session has written.
+It needs the right to read the journal of the system: root, or a member of the group
+.BR wheel ,
+.B adm
+or
+.BR systemd\-journal .
+.TP
+.B reload
+Read the configuration again, as
+.B systemctl reload mrrp
+does.
+It counts from the next login screen on.
+Root only.
+.TP
+.B restart\-greeter
+Begin anew with the login screen, for example if a theme does not work.
+Root only.
+.TP
+.B theme list
+List the installed themes, with a star at the one in use.
+.TP
+.BI "theme apply " NAME
+Use a theme, from the next login screen on.
+This changes the
+.B theme
+line in
+.I /etc/mrrp/mrrp.toml
+and nothing else.
+A theme that is broken is refused.
+.TP
+.BR "theme options" " [\fITHEME\fR]"
+Show what
+.B [theme_options]
+can set for a theme, with the types and the values now.
+.I THEME
+is the name of an installed theme or a folder.
+Without it, it is the one in use.
+.TP
+.BI "theme new " THEME
+Start a theme of your own from a template.
+A name is for one in
+.IR /etc/mrrp/themes ,
+and
+.I ./mine
+for a folder here.
+.TP
+.BR "theme preview " "\fITHEME\fR [\fIARGUMENTS\fR...]"
+Open a theme in a window, and again whenever one of its files changes.
+This starts
+.BR mrrp\-preview (1),
+a package of its own, with the same arguments.
+.TP
+.B import\-sddm
+Print the
+.I mrrp.toml
+that does the same as the SDDM configuration of this computer.
+It writes nothing.
+.TP
+.BR help " [\fICOMMAND\fR]"
+Print help for a command, as
+.B \-\-help
+does.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH EXIT STATUS
+0 if all went well, 1 if something failed or
+.B check
+or
+.B doctor
+found an error, and 2 if the command line was not understood.
+.SH FILES
+.TP
+.I /etc/mrrp/mrrp.toml
+The configuration: see
+.BR mrrp.toml (5).
+.TP
+.I /run/mrrp/control.sock
+Where
+.B mrrp
+asks the daemon.
+.SH EXAMPLES
+Use another theme, after a look at it:
+.PP
+.RS
+.nf
+mrrp theme preview side\-panel
+sudo mrrp theme apply side\-panel
+.fi
+.RE
+.PP
+Take over from SDDM:
+.PP
+.RS
+.nf
+mrrp import\-sddm | sudo install \-Dm644 /dev/stdin /etc/mrrp/mrrp.toml
+mrrp doctor
+.fi
+.RE
+.SH SEE ALSO
+.BR mrrp.toml (5),
+.BR mrrp\-theme (5),
+.BR mrrp\-preview (1),
+.BR mrrpd (8)
+.PP
+https://github.com/tlia1/mrrp

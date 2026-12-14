@@ -1,0 +1,25 @@
+#%PAM-1.0
+# Logs a user in with a finger instead of the password, if mrrp.toml says
+#   [users]
+#   beside_password = ["fingerprint"]
+# It needs libpam-fprintd, and a finger that the user has shown it:
+# fprintd-enroll. That package also adds itself to common-auth, where it makes
+# everybody wait for a finger before they can type a password. This stops it:
+#   pam-auth-update --disable fprintd
+# A finger opens no keyring, because only the password can.
+auth        requisite   pam_nologin.so
+# Never with a `-` in front: without the module, anybody would get in.
+auth        required    pam_fprintd.so
+@include common-account
+# Whoever has to change the password types the old one first.
+password    required    pam_deny.so
+-session    required    pam_selinux.so close
+session     required    pam_loginuid.so
+# What comes after this one runs as the user, for SELinux too.
+-session    required    pam_selinux.so open
+session     optional    pam_keyinit.so force revoke
+session     required    pam_limits.so
+@include common-session
+# /etc/environment, and the language.
+session     required    pam_env.so
+session     required    pam_env.so envfile=/etc/default/locale

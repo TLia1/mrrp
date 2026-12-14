@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mrrp_core::config::Config;
+use mrrp_core::config::{Config, Method};
 
 use super::{Finding, list};
 
@@ -22,6 +22,9 @@ const LOGIN: &str = "mrrp";
 const GREETER: &str = "mrrp-greeter";
 const AUTOLOGIN: &str = "mrrp-autologin";
 
+/// What is wrong with another method than the password keeps nobody out.
+const PASSWORD_WORKS: &str = "Until then, only the password works";
+
 /// The four stacks that a service has.
 const KINDS: [&str; 4] = ["auth", "account", "password", "session"];
 
@@ -31,6 +34,9 @@ const LOGIND: &str = "pam_systemd.so";
 
 /// Refuses everybody whose shell is not in `/etc/shells`.
 const SHELLS: &str = "pam_shells.so";
+
+/// Waits for a finger, and nobody can type a password meanwhile.
+const FINGERPRINTS: &str = "pam_fprintd.so";
 
 /// The class that packages ask for, and the first systemd that knows it.
 const LIGHT_CLASS: &str = "class=user-light";
@@ -104,19 +110,26 @@ impl System for ThisComputer {
 
 /// Also returns whether PAM wants to know everybody's shell.
 pub fn check(config: &Config, systemd: Option<u32>) -> (Vec<Finding>, bool) {
-    judge(&ThisComputer::new(), config.autologin.user.is_some(), systemd)
+    let methods: Vec<String> = config.users.beside_password.iter().map(Method::service).collect();
+    judge(&ThisComputer::new(), config.autologin.user.is_some(), &methods, systemd)
 }
 
-fn judge(system: &impl System, has_autologin: bool, systemd: Option<u32>) -> (Vec<Finding>, bool) {
+/// `methods` are the services of what works beside the password.
+fn judge(system: &impl System, has_autologin: bool, methods: &[String], systemd: Option<u32>) -> (Vec<Finding>, bool) {
     // By place: the three services have most of their rules in common.
     let mut found: BTreeMap<(PathBuf, usize), Finding> = BTreeMap::new();
     let mut wants_known_shell = false;
-    for service in [LOGIN, GREETER, AUTOLOGIN] {
+    let services: Vec<&str> =
+        [LOGIN, GREETER, AUTOLOGIN].into_iter().chain(methods.iter().map(String::as_str)).collect();
+    for service in services.iter().copied() {
+        let is_method = methods.iter().any(|method| method == service);
         let Some((file, _)) = system.rules(service) else {
             let file = Path::new(FOLDERS[0]).join(service);
             let text = format!("{} is missing", file.display());
             let finding = if service == AUTOLOGIN && !has_autologin {
                 Finding::warning(text, "Nothing needs it before [autologin] in mrrp.toml names a user")
+            } else if is_method {
+                Finding::warning(text, format!("users.beside_password in mrrp.toml needs it. {PASSWORD_WORKS}"))
             } else {
                 Finding::error(text, "Nobody can log in without it. The package of Mrrp has one")
             };
@@ -129,19 +142,24 @@ fn judge(system: &impl System, has_autologin: bool, systemd: Option<u32>) -> (Ve
                 let here = || (file.to_owned(), rule.line);
                 if rule.includes() {
                     let text = format!("{}:{}: there are no rules called {}", file.display(), rule.line, rule.module);
-                    let advice = "The files in packaging/pam.d are for Arch. Other distributions need their own";
+                    let advice = "These rules are for another distribution. Each needs its own: packaging/ has them";
                     found.insert(here(), Finding::error(text, advice));
                     return;
                 }
                 let name = rule.module.rsplit('/').next().unwrap_or_default();
                 if !system.has_module(&rule.module) {
                     if !rule.may_be_missing {
-                        found.entry(here()).or_insert_with(|| judge_missing(file, rule));
+                        found.entry(here()).or_insert_with(|| judge_missing(file, rule, is_method));
                     }
                     return;
                 }
                 tells_logind |= kind == "session" && name == LOGIND;
                 wants_known_shell |= service == LOGIN && name == SHELLS;
+                if service == LOGIN && kind == "auth" && name == FINGERPRINTS && !methods.is_empty() {
+                    let text = format!("{}:{}: {name} makes the password wait for a finger", file.display(), rule.line);
+                    let advice = "users.beside_password in mrrp.toml waits for both at once. Take it out of there";
+                    found.insert(here(), Finding::warning(text, advice));
+                }
                 if service == GREETER
                     && name == LOGIND
                     && rule.arguments.iter().any(|argument| argument == LIGHT_CLASS)
@@ -161,15 +179,17 @@ fn judge(system: &impl System, has_autologin: bool, systemd: Option<u32>) -> (Ve
     }
     let mut findings: Vec<Finding> = found.into_values().collect();
     if findings.is_empty() {
-        findings.push(Finding::good(format!("the PAM rules {}", list(&[LOGIN, GREETER, AUTOLOGIN]))));
+        findings.push(Finding::good(format!("the PAM rules {}", list(&services))));
     }
     (findings, wants_known_shell)
 }
 
-fn judge_missing(file: &Path, rule: &Rule) -> Finding {
+fn judge_missing(file: &Path, rule: &Rule, is_method: bool) -> Finding {
     let text = format!("{}:{}: {} is not installed", file.display(), rule.line, rule.module);
     if rule.is_optional() {
         Finding::warning(text, "PAM goes on without it, and complains in the journal")
+    } else if is_method {
+        Finding::warning(text, PASSWORD_WORKS)
     } else {
         Finding::error(text, "PAM refuses everybody because of that")
     }
@@ -252,10 +272,13 @@ mod tests {
     use super::super::tests::complaints;
     use super::*;
 
-    const OURS: [(&str, &str); 3] = [
+    const FINGERPRINT: &str = "mrrp-fingerprint";
+
+    const OURS: [(&str, &str); 4] = [
         (LOGIN, include_str!("../../../../packaging/pam.d/mrrp")),
         (GREETER, include_str!("../../../../packaging/pam.d/mrrp-greeter")),
         (AUTOLOGIN, include_str!("../../../../packaging/pam.d/mrrp-autologin")),
+        (FINGERPRINT, include_str!("../../../../packaging/pam.d/mrrp-fingerprint")),
     ];
 
     /// Shortened. `pam_shells.so` is in no other file.
@@ -276,6 +299,18 @@ session required pam_unix.so
 session optional pam_extra.so
 ";
 
+    macro_rules! rules_for {
+        ($distribution:literal: $($shared:literal)*) => {
+            vec![
+                (LOGIN, include_str!(concat!("../../../../packaging/pam.d-", $distribution, "/mrrp"))),
+                (GREETER, include_str!(concat!("../../../../packaging/pam.d-", $distribution, "/mrrp-greeter"))),
+                (AUTOLOGIN, include_str!(concat!("../../../../packaging/pam.d-", $distribution, "/mrrp-autologin"))),
+                (FINGERPRINT, include_str!(concat!("../../../../packaging/pam.d-", $distribution, "/mrrp-fingerprint"))),
+                $(($shared, include_str!(concat!("../../../../tests/vm/pam.d-", $distribution, "/", $shared))),)*
+            ]
+        };
+    }
+
     struct Computer {
         files: BTreeMap<&'static str, String>,
         missing: Vec<&'static str>,
@@ -289,8 +324,22 @@ session optional pam_extra.so
             Self { files, missing: vec!["pam_kwallet5.so"] }
         }
 
+        /// Those that no VM of ours runs, each with what its shared files
+        /// are like, and with nothing missing.
+        fn others() -> [Self; 3] {
+            [
+                rules_for!("debian": "common-auth" "common-account" "common-password" "common-session"),
+                rules_for!("fedora": "password-auth" "fingerprint-auth" "postlogin"),
+                rules_for!("opensuse": "common-auth" "common-account" "common-password" "common-session"),
+            ]
+            .map(|files| {
+                let files = files.into_iter().map(|(name, text)| (name, text.to_owned())).collect();
+                Self { files, missing: Vec::new() }
+            })
+        }
+
         fn judge(&self) -> (Vec<Finding>, bool) {
-            judge(self, false, Some(262))
+            judge(self, false, &[], Some(262))
         }
     }
 
@@ -326,13 +375,72 @@ session optional pam_extra.so
     }
 
     #[test]
+    fn each_distribution_has_rules_that_fit() {
+        for mut computer in Computer::others() {
+            let judge = |computer: &Computer| judge(computer, true, &[FINGERPRINT.to_owned()], Some(255)).0;
+            assert_eq!(complaints(&judge(&computer)), []);
+            // What a smaller computer does not have keeps nobody out.
+            computer.missing.extend(["pam_gnome_keyring.so", "pam_kwallet5.so", "pam_systemd_loadkey.so"]);
+            assert!(judge(&computer).iter().all(|finding| finding.severity != Some(Error)));
+        }
+    }
+
+    /// Nothing but one of these may let somebody in, and it has to be there.
+    #[test]
+    fn every_login_is_checked() {
+        let arch = Computer::arch();
+        for computer in Computer::others().iter().chain([&arch]) {
+            for (service, checks) in [(LOGIN, "pam_unix.so"), (FINGERPRINT, FINGERPRINTS)] {
+                let mut asked = Vec::new();
+                follow(computer, service, "auth", 0, &mut |_, rule| {
+                    if rule.module == checks {
+                        asked.push(rule.clone());
+                    }
+                });
+                let [rule] = &asked[..] else { panic!("{service} asks {} times", asked.len()) };
+                assert!(!rule.may_be_missing && rule.control != "optional", "{rule:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_does_not_wait_for_a_finger() {
+        let mut computer = Computer::arch();
+        let before = "auth sufficient pam_fprintd.so\n";
+        computer.files.insert("system-auth", format!("{before}{SYSTEM_AUTH}"));
+        let judge = |methods: &[String]| judge(&computer, false, methods, None).0;
+        let found = "/etc/pam.d/system-auth:1: pam_fprintd.so makes the password wait for a finger";
+        assert_eq!(complaints(&judge(&[FINGERPRINT.to_owned()])), [(Warning, found)]);
+        // Some may want it like that.
+        assert_eq!(complaints(&judge(&[])), []);
+    }
+
+    #[test]
     fn a_missing_file_is_an_error_if_somebody_needs_it() {
         let mut computer = Computer::arch();
         computer.files.remove(AUTOLOGIN);
         assert_eq!(complaints(&computer.judge().0), [(Warning, "/etc/pam.d/mrrp-autologin is missing")]);
-        assert_eq!(judge(&computer, true, None).0[0].severity, Some(Error));
+        assert_eq!(judge(&computer, true, &[], None).0[0].severity, Some(Error));
         computer.files.remove(LOGIN);
         assert_eq!(complaints(&computer.judge().0)[0], (Error, "/etc/pam.d/mrrp is missing"));
+    }
+
+    #[test]
+    fn a_method_without_its_module_keeps_nobody_out() {
+        let mut computer = Computer::arch();
+        let judge = |computer: &Computer| judge(computer, false, &[FINGERPRINT.to_owned()], None).0;
+        assert_eq!(complaints(&judge(&computer)), []);
+        computer.missing.push("pam_fprintd.so");
+        let missing = "/etc/pam.d/mrrp-fingerprint:12: pam_fprintd.so is not installed";
+        assert_eq!(complaints(&judge(&computer)), [(Warning, missing)]);
+        // Only those who want it hear of it.
+        assert_eq!(complaints(&computer.judge().0), []);
+        // PAM would skip it, and what is left lets everybody in.
+        let rules = read(&computer.files[FINGERPRINT]);
+        let finger = rules.iter().find(|rule| rule.module == "pam_fprintd.so").unwrap();
+        assert!(!finger.may_be_missing && finger.control == "required");
+        computer.files.remove(FINGERPRINT);
+        assert_eq!(complaints(&judge(&computer)), [(Warning, "/etc/pam.d/mrrp-fingerprint is missing")]);
     }
 
     #[test]
@@ -374,7 +482,7 @@ session optional pam_extra.so
 
     #[test]
     fn an_older_systemd_needs_another_class() {
-        let judge = |version| judge(&Computer::arch(), false, version).0;
+        let judge = |version| judge(&Computer::arch(), false, &[], version).0;
         assert_eq!(
             complaints(&judge(Some(257))),
             [(Error, "/etc/pam.d/mrrp-greeter:9: systemd 257 knows no class=user-light")]

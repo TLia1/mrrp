@@ -31,4 +31,4 @@ The `greeter-command` [scenario](development/testing.md#scenarios) has a small g
 
 - The bridge answers the daemon's pings itself. A foreign greeter that crashes is replaced by the default theme, but one that hangs is not noticed. Ctrl+Alt+F3 is the way out, unless its compositor hangs too.
 - It knows nothing of the notices, the Ctrl+Alt+Backspace or the sandbox of Mrrp's own greeter.
-- Only Wayland sessions can be started, as everywhere until [M8](development/roadmap.md): a command with `XDG_SESSION_TYPE=x11` is refused with a message.
+- A command with `XDG_SESSION_TYPE=x11` has to start the X server itself, for example with `startx`, as it does with greetd. Mrrp's own login screen does that [for its sessions](design/sessions.md#x11-sessions).

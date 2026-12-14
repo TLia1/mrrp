@@ -158,6 +158,7 @@ impl Bridge {
             // greetd has no words for these, and its greeters no need for them.
             ToGreeter::Hello { .. }
             | ToGreeter::Conversation { .. }
+            | ToGreeter::Beside { .. }
             | ToGreeter::Autologin { .. }
             | ToGreeter::LoggedIn(_)
             | ToGreeter::Notice(_) => {}

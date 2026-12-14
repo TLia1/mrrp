@@ -22,6 +22,7 @@
 | Change what the packages install, or the systemd unit | [Packaging](development/packaging.md) |
 | See what is done, what comes next and what could go wrong | [Roadmap](development/roadmap.md) |
 | Read what each milestone took, and what to watch out for | [Milestones](development/milestones.md) |
+| Review the part that runs as root | [Notes for a security review](development/review.md) |
 
 ## How it works, and why
 

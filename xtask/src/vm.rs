@@ -203,7 +203,11 @@ fn device(cmd: &mut Command, device: &str) {
 /// Where a file of the package goes in the VM's `/etc`. `/usr` is the host's,
 /// but what systemd and PAM read has a place in both.
 fn place_in_etc(installed: &str) -> Option<&str> {
-    installed.strip_prefix("etc/").or_else(|| installed.strip_prefix("usr/lib/").filter(|to| !to.starts_with("mrrp/")))
+    let is_read_there = |to: &&str| to.starts_with("dbus-1/");
+    installed
+        .strip_prefix("etc/")
+        .or_else(|| installed.strip_prefix("usr/lib/").filter(|to| !to.starts_with("mrrp/")))
+        .or_else(|| installed.strip_prefix("usr/share/").filter(is_read_there))
 }
 
 /// `share/package`, what the package installs, `share/etc`, the skeleton with

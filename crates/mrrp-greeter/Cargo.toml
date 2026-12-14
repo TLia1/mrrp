@@ -11,6 +11,7 @@ publish.workspace = true
 drm.workspace = true
 input.workspace = true
 landlock.workspace = true
+libc.workspace = true
 libseat.workspace = true
 mrrp-core.workspace = true
 mrrp-sys.workspace = true

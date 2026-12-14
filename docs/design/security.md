@@ -21,7 +21,7 @@ The greeter opens what it needs, then gives up the rest, before it loads the the
 
 - **landlock** allows reading the theme, `/usr/lib` and `/usr/share`, the settings for fonts, keyboards and libinput in `/etc`, `/run/udev` and `/sys`, and writing only to `/var/cache/mrrp`. TCP is forbidden, and so are abstract sockets and signals to other programs. A unit test tries to read `/etc/passwd` and a home folder, to write, to connect and to start a program, and all of it is refused.
 - **`no_new_privs`** makes setuid programs harmless.
-- **seccomp** ([M8](../development/milestones.md#m8--hardening-and-10)) adds a list of allowed system calls: no `execve`, no new sockets, no `ptrace`.
+- **seccomp** allows a list of about 120 system calls, in `crates/mrrp-greeter/src/sandbox.rs`. There is no `execve`, no `ptrace` and no `connect` on it, and the only sockets it can open are those that tell of new devices. All else fails with `ENOSYS`, as on an older kernel, so a library that tries something new falls back instead of ending the login screen. The kernel logs every refusal: `journalctl --boot --grep 'comm="mrrp-greeter"'`.
 - Files outside the theme, such as avatars or a wallpaper named in `[theme_options]`, are opened before the sandbox closes and decoded after it.
 
 A kernel without some of this gives as much as it can, and the greeter logs what is missing. The sandbox closes after the seat is open, because libseat needs its socket, and before the first file of the theme is read.
@@ -31,6 +31,10 @@ Landlock rules did not match files on the VM's shared folder (9p), so the VM cop
 ## Why the service itself is not sandboxed
 
 Every session is a descendant of `mrrp.service` and inherits its restrictions. `NoNewPrivileges=` would break `sudo` on the desktop, and `PrivateTmp=` or `ProtectSystem=` would change what users see. Mrrp restricts the greeter and drops rights in the worker's child instead.
+
+## SELinux
+
+The daemon, its workers and the login screen run in `xdm_t`, as every display manager does, and `pam_selinux.so` sets the domain of the user for the next program that a worker starts, which is `mrrp-exec`. [`packaging/selinux`](../../packaging/selinux) labels the files for that. This is written after the policy of Fedora and [has not been tried](../install.md#selinux).
 
 ## Lessons from other display managers
 

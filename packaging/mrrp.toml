@@ -53,6 +53,7 @@ hide_shells = ["/usr/bin/nologin", "/usr/bin/false"]
 list = "auto"                  # auto (up to 7 users) | always | never (type the name)
 remember = true                # preselect the last user and their last session
 allow_root = false
+beside_password = []           # or ["fingerprint"]: PAM rules in /etc/pam.d/mrrp-fingerprint
 
 [sessions]
 default = "@last"              # "@last" or a session id such as "mango"

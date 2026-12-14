@@ -14,10 +14,13 @@ sudo mrrp theme apply side-panel
 - [A theme from ready-made parts](#a-theme-from-ready-made-parts)
 - [The @mrrp interface](#the-mrrp-interface): everything a theme can know and ask for
 - [A theme from scratch](#a-theme-from-scratch)
+- [What every theme has to do](#what-every-theme-has-to-do): a list to go through before others use yours
 - [Options](#options)
+- [Translations](#translations)
 - [What the CPU renderer cannot do](#what-the-cpu-renderer-cannot-do)
 - [Previewing](#previewing)
 - [Failure and fallback](#failure-and-fallback)
+- [Giving it to others](#giving-it-to-others)
 
 See also [Porting an SDDM theme](porting-sddm-themes.md), and [Loading a theme](design/rendering.md#loading-a-theme) for what Mrrp does with one.
 
@@ -55,6 +58,8 @@ See also [Porting an SDDM theme](porting-sddm-themes.md), and [Loading a theme](
     sudo mrrp theme apply my-theme
     ```
 
+The language is [Slint](https://docs.slint.dev/latest/docs/slint/), which takes an hour to learn for somebody who knows CSS or QML. Nothing on this page needs Rust.
+
 From a copy of this repository, without installing anything, `cargo run --release -p mrrp-cli -- theme new ./my-theme` and `cargo run --release -p mrrp-preview -- ./my-theme` do the first two.
 
 Each login screen runs the theme in a [sandbox](design/security.md#the-greeters-sandbox). A theme does see the password while it is typed, as any login screen must. Install themes from people you trust.
@@ -67,6 +72,7 @@ my-theme/
 ├── theme.slint
 ├── wallpaper.png
 ├── fonts/Inter-Light.ttf
+├── lang/fr.po              # its texts in French
 └── preview.png             # for a gallery; Mrrp does not read it
 ```
 
@@ -177,7 +183,7 @@ export global Mrrp {
     in property <Phase> phase: idle;
     in property <string> prompt: "Password";   // PAM's question, whatever it is
     in property <bool> prompt-secret: true;
-    in property <string> message;              // errors and information from PAM
+    in property <string> message;              // errors and information, translated
     in property <string> notice;               // what is wrong with the configuration
     in property <bool> caps-lock;
     in property <string> time;
@@ -261,7 +267,7 @@ component Login inherits Rectangle {
             if field.text == "": Text { x: 20px; text: Mrrp.prompt; color: root.ink.with-alpha(50%); font-size: 16px; }
         }
         Text {
-            text: Mrrp.caps-lock ? "Caps Lock is on" : Mrrp.message;
+            text: Mrrp.caps-lock ? @tr("Caps Lock is on") : Mrrp.message;
             color: Mrrp.phase == Phase.failed ? #f38ba8 : root.ink;
             font-size: 14px;
             horizontal-alignment: center;
@@ -301,12 +307,34 @@ export component Greeter inherits Window {
         Action { text: Mrrp.sessions[Mrrp.session].label; ink: root.ink;
             clicked => { Mrrp.session = Math.mod(Mrrp.session + 1, Mrrp.sessions.length); } }
         Rectangle { }
-        if Mrrp.can-suspend: Action { text: "Suspend"; ink: root.ink; clicked => { Mrrp.power(PowerAction.suspend); } }
-        Action { text: "Restart"; ink: root.ink; clicked => { Mrrp.power(PowerAction.restart); } }
-        Action { text: "Shut down"; ink: root.ink; clicked => { Mrrp.power(PowerAction.power-off); } }
+        if Mrrp.can-suspend: Action { text: @tr("Suspend"); ink: root.ink; clicked => { Mrrp.power(PowerAction.suspend); } }
+        Action { text: @tr("Restart"); ink: root.ink; clicked => { Mrrp.power(PowerAction.restart); } }
+        Action { text: @tr("Shut down"); ink: root.ink; clicked => { Mrrp.power(PowerAction.power-off); } }
     }
 }
 ```
+
+## What every theme has to do
+
+With `LoginCard`, `UserButtons`, `SessionButton`, `PowerButtons` and `Notice`, the first seven are done. Each can be tried in the [preview](#previewing), with the key or option in the last column.
+
+| It has to | Because otherwise | Try it with |
+| --- | --- | --- |
+| Show `prompt`, and hide what is typed only if `prompt-secret` is true | Nobody can answer a one-time code or choose a new password | F7 |
+| Give the field the keyboard at the start, and again when it comes back after having been hidden | People type into nothing | F6 twice, then type |
+| Call `submit` with the answer and empty the field | The password stays on the screen, and Enter sends it twice | Type, then Enter |
+| Show `message`, whatever the phase is, with room for two lines | "Wrong name or password" and "Place your finger on the reader" go unread | The password `wrong` |
+| Say that Caps Lock is on, and which layout is used if there are several | These two are why a right password is refused | F9 |
+| Offer the users and the sessions, and the buttons that `can-suspend` and its sisters allow | Only the first user gets in, and only to the first desktop | |
+| Show `notice` somewhere, if there is one | Whoever looks after the computer never learns what is wrong | F8 |
+| Work without any user in `users`: then `prompt` asks for the name | The list is empty where `mrrp.toml` hides it, or with more than seven users | `--data` with `users = []` |
+| Put the password field only where `primary` is true | Every monitor has one, and all get the same letters | F4 |
+| Fit 1366 × 768, and twice the scale on a 4K monitor | A button is outside of the picture on somebody's laptop | F2, F3 |
+| Leave room for [longer texts](#translations) | German does not fit | `--language de` |
+
+Take no answer while `phase` is `busy`: one has just been sent. Take one as soon as it is `prompt`, even if PAM has not asked yet: Mrrp keeps it until then.
+
+`debug("text", value);` anywhere in the code prints to the terminal of the preview, and to the journal on the login screen.
 
 ## Options
 
@@ -323,6 +351,42 @@ A theme's options are simply the `in` and `in-out` properties of its `Greeter` c
 - `mrrp theme options` prints names, types and current values, and `mrrp check` reports an unknown option or a wrong type with its line.
 - An enum cannot be an option, because Slint's public API does not reveal its name. Use a string and compare it.
 - Options are set right after the component is created, so a value copied from an option in `init` is too early. Linking with `<=>`, as the short theme does, is the way.
+
+## Translations
+
+The login screen speaks the system's language, the one in `/etc/locale.conf` (or, on Debian, `/etc/default/locale`), as far as somebody has translated it. Mrrp has its own texts in German, Spanish and French, and English for everybody else. `prompt`, `message` and `notice` are already translated when a theme gets them, and so are the [ready-made parts](#a-theme-from-ready-made-parts). What PAM's own modules ask is in the language they choose.
+
+A theme's own texts are translated if they are inside of `@tr()`:
+
+```slint
+Text { text: @tr("Good to see you"); }
+Text { text: @tr("{} is logged in", Mrrp.users[Mrrp.user].label); }
+```
+
+The translations are in the theme's folder, in one `.po` file for each language: `lang/fr.po`, or `lang/pt_BR.po` for one country's. These are the files that gettext uses, and any editor for them will do:
+
+```po
+msgid "Good to see you"
+msgstr "Content de vous revoir"
+
+msgid "{} is logged in"
+msgstr "{} est connecté"
+```
+
+Write them by hand, or let [slint-tr-extractor](https://docs.slint.dev/latest/docs/slint/guide/development/translations/) collect the texts of your `.slint` files. Nothing has to be compiled. This shows the result, whatever the language of your desktop is:
+
+```bash
+mrrp theme preview ./my-theme --language fr
+```
+
+- What the theme does not translate is looked up among Mrrp's own texts, so `@tr("Suspend")`, `@tr("Restart")` and `@tr("Shut down")` cost nothing. [`lang/fr.po`](../crates/mrrp-theme/lang/fr.po) has all of them. What is not there either stays as it is in the `.slint` file.
+- A theme that compares a text of Mrrp's must compare the translated one: `Mrrp.message == @tr("Wrong name or password.")`.
+- `@tr("context" => "text")` tells two meanings of a text apart, with `msgctxt "context"` in the file. The extractor writes the name of the component there, and that is fine as well.
+- There are no plurals: `@tr("{n} user" | "{n} users" % count)` works, in English only.
+- Entries that are marked as `fuzzy` are not used. `mrrp check` reports a translation with other places for values than its text, and a line that makes no sense.
+- Translations are often a third longer. Leave them room, and look at the German ones first.
+
+For another language in Mrrp itself, copy `crates/mrrp-theme/lang/fr.po`, translate it, and add it to the list at the top of [`words.rs`](../crates/mrrp-theme/src/words.rs). A unit test says what is missing. The journal, the `mrrp` command and the text greeter are in English only: they are what one looks up, and the last one has to work with the kernel's own font.
 
 ## What the CPU renderer cannot do
 
@@ -353,3 +417,23 @@ It is a package of its own, `mrrp-preview-git`. `mrrp theme preview side-panel` 
 - There are no fonts: one is part of the greeter, and every theme falls back to it.
 
 Ctrl+Alt+Backspace starts the default theme at any time. The greeter handles it before the theme sees the key, so even a theme that swallows everything cannot lock you out.
+
+## Giving it to others
+
+A theme is complete in its folder. Others copy it to `/etc/mrrp/themes`, and a package installs it to `/usr/share/mrrp/themes`. Before that:
+
+1. Go through [what every theme has to do](#what-every-theme-has-to-do).
+2. Let Mrrp look for mistakes. Once the theme is the one in use, this names anything the CPU does not draw, options that do not exist, and broken translations:
+
+    ```bash
+    mrrp check
+    ```
+
+3. Make a picture of it:
+
+    ```bash
+    mrrp theme preview ./my-theme --size 1920x1080 --screenshot my-theme/preview.png
+    ```
+
+4. Say where the pictures and fonts are from, and under which licence, in a file next to them.
+5. Keep `api` and `slint` in `theme.toml`. They are what lets a later Mrrp show the theme as you have made it.

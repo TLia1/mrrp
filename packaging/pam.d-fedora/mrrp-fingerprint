@@ -1,0 +1,22 @@
+#%PAM-1.0
+# Logs a user in with a finger instead of the password, if mrrp.toml says
+#   [users]
+#   beside_password = ["fingerprint"]
+# It needs fprintd-pam, a finger that the user has shown it (fprintd-enroll),
+# and `authselect enable-feature with-fingerprint`. Without the last one,
+# fingerprint-auth refuses everybody.
+# A finger opens no keyring, because only the password can.
+auth        substack    fingerprint-auth
+auth        include     postlogin
+account     required    pam_nologin.so
+account     include     fingerprint-auth
+# Whoever has to change the password types the old one first.
+password    required    pam_deny.so
+session     required    pam_selinux.so close
+session     required    pam_loginuid.so
+# What comes after this one runs as the user, for SELinux too.
+session     required    pam_selinux.so open
+session     optional    pam_keyinit.so force revoke
+session     required    pam_namespace.so
+session     include     fingerprint-auth
+session     include     postlogin

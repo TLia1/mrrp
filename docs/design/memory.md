@@ -15,16 +15,16 @@ While a user is logged in, Mrrp is two sleeping processes. The target is at most
 | Greeter, login screen shown | 40,000 kB | 20,100 kB | 31,700 kB | 34,900 kB |
 | Greeter, user logged in | 0 | 0 | 0 | 0 |
 
-The prototype daemon had no config, no control socket and no state, so the targets leave room. This is what M6 has, as `cargo xtask memory` measures it *(VM)*:
+The prototype daemon had no config, no control socket and no state, so the targets leave room. This is what M8 has, as `cargo xtask memory` measures it *(VM)*:
 
 | Process | Private | PSS | RSS |
 | --- | --- | --- | --- |
-| `mrrpd`, 10 s after a login | 184 kB | 605 kB | 2,932 kB |
-| Worker, 10 s after a login | 852 kB | 4,894 kB | 8,680 kB |
-| Greeter, login screen shown | 17,424 kB | 28,201 kB | 31,740 kB |
-| The greeter's own worker | 376 kB | 1,513 kB | 4,432 kB |
+| `mrrpd`, 10 s after a login | 188 kB | 639 kB | 2,868 kB |
+| Worker, 10 s after a login | 856 kB | 5,036 kB | 8,848 kB |
+| Greeter, login screen shown | 17,492 kB | 28,316 kB | 31,848 kB |
+| The greeter's own worker | 372 kB | 1,551 kB | 4,616 kB |
 
-The greeter's figures are for one monitor: the prototype's at 1080p with a wallpaper, M6's with the default theme. Two screen buffers of 8.3 MB come on top, in the graphics driver.
+The greeter's figures are for one monitor: the prototype's at 1080p with a wallpaper, M8's with the default theme. Two screen buffers of 8.3 MB come on top, in the graphics driver.
 
 ## Compared with SDDM
 
@@ -70,4 +70,4 @@ sudo grep -E '^(Rss|Pss|Anonymous):' /proc/$(pidof -s mrrpd)/smaps_rollup
 
 `cargo xtask memory` logs in inside the VM, waits 10 s, reads these lines for every Mrrp process and fails above the budget. A second run logs in and out 200 times and fails if the daemon has grown by more than 64 kB, or has more files open, or if systemd keeps more for it than after the first login.
 
-The daemon grew by 28 kB in each of two runs *(VM)*: 184 kB after the first login, 208 after 50, 212 after 100, and still 212 after 200.
+The daemon grew by 16 kB in the last run *(VM)*: 188 kB after the first login, 204 after 50, and still 204 after 200. In two runs before that it was 28 kB.

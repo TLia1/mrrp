@@ -3,6 +3,8 @@
 //! moment. The world checks every action against what must always hold, and
 //! when it is left alone for a while, somebody must be able to log in or work.
 
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
 
 use super::*;
@@ -44,7 +46,12 @@ fn rules() -> Rules {
         autologin: None,
         power: vec![PowerAction::Suspend],
         foreign: false,
+        methods: Vec::new(),
     }
+}
+
+fn with_fingerprint(rules: Rules) -> Rules {
+    Rules { methods: vec![Method::try_from("fingerprint".to_owned()).unwrap()], ..rules }
 }
 
 fn autologin(again: bool) -> Rules {
@@ -118,6 +125,8 @@ struct World {
     /// What the kernel has been asked for.
     wanted: Option<u32>,
     workers: BTreeMap<WorkerId, (Doing, String)>,
+    /// Those that wait for a finger, beside one that waits for a password.
+    methods: BTreeSet<WorkerId>,
     /// Those that the next daemon will find.
     kept: BTreeMap<WorkerId, Kept>,
     /// Desktops whose worker has crashed, with their VT and user. They go on
@@ -166,6 +175,7 @@ impl World {
             front: LOGIN_VT,
             wanted: None,
             workers: BTreeMap::new(),
+            methods: BTreeSet::new(),
             kept: BTreeMap::new(),
             orphans: Vec::new(),
             greeter: None,
@@ -249,6 +259,15 @@ impl World {
                 let user = login.user.clone();
                 self.workers.insert(worker, (Doing::Asking(login), user));
             }
+            Action::StartMethod { worker, attempt: _, method, login } => {
+                assert_eq!(method.service(), "mrrp-fingerprint");
+                assert!(self.methods.iter().all(|id| self.workers[id].0 == Doing::Exiting), "two wait for a finger");
+                assert!(self.asks_for_password(), "there is no attempt to be beside of");
+                assert!(self.greeter.is_some_and(|screen| screen.kind.is_ours_to_see()), "nobody says what to do");
+                let user = login.user.clone();
+                self.workers.insert(worker, (Doing::Asking(login), user));
+                self.methods.insert(worker);
+            }
             Action::TellGreeter(message) => answers.extend(self.greeter_hears(message)),
             Action::TellWorker(id, message) => answers.extend(self.worker_hears(id, &message)),
             Action::Keep(id) => {
@@ -298,6 +317,14 @@ impl World {
         }
     }
 
+    /// Whether somebody could type a password.
+    fn asks_for_password(&self) -> bool {
+        let asks = |(id, (doing, _)): (&WorkerId, &(Doing, String))| {
+            matches!(doing, Doing::Asking(_)) && !self.methods.contains(id)
+        };
+        self.workers.iter().any(asks)
+    }
+
     fn greeter_hears(&mut self, message: ToGreeter) -> Option<Event> {
         if message == ToGreeter::Exit {
             let blind = self.greeter.is_some_and(|screen| !screen.kind.is_ours_to_see() || screen.watches.is_none());
@@ -336,7 +363,7 @@ impl World {
                 self.logged_in = users;
             }
             ToGreeter::Notice(_) => assert_ne!(screen.kind, Graphical, "what is wrong with it?"),
-            ToGreeter::Conversation { .. } => unreachable!("the seat does not see sockets"),
+            ToGreeter::Conversation { .. } | ToGreeter::Beside { .. } => unreachable!("the seat does not see sockets"),
             ToGreeter::Starting { vt, .. } => {
                 screen.showing = Showing::Goodbye;
                 screen.watches = Some(vt);
@@ -431,6 +458,7 @@ impl World {
     fn end(&mut self, id: WorkerId) {
         let Some((doing, user)) = self.workers.remove(&id) else { return };
         self.kept.remove(&id);
+        self.methods.remove(&id);
         if matches!(doing, Doing::Asking(_)) {
             self.no_attempt_before = self.now + CRASH_DELAY;
         }
@@ -463,6 +491,7 @@ impl World {
         self.waiting_for_login_vt = None;
         self.no_attempt_before = self.now;
 
+        self.methods.clear();
         let kept = std::mem::take(&mut self.kept);
         for (old, (doing, user)) in std::mem::take(&mut self.workers) {
             // The others notice, and give up at once.
@@ -501,7 +530,7 @@ impl World {
         self.may_leave = match request {
             Request::RestartGreeter => true,
             Request::Reload => self.front != LOGIN_VT,
-            Request::Status | Request::Switch(_) => false,
+            Request::Status | Request::Switch(_) | Request::LoginScreenFor { .. } => false,
         };
         self.tell(Event::Request(1, uid, request));
         self.may_leave = false;
@@ -579,6 +608,17 @@ impl World {
                 };
                 (Doing::Accepted, FromWorker::Accepted { uid: uid_of(&user), user, session, running })
             }
+            // Another finger, or none for too long.
+            Doing::Asking(_) if self.methods.contains(&id) => {
+                let message = if id.is_multiple_of(2) {
+                    self.no_attempt_before = self.now + Duration::from_secs(2);
+                    FromWorker::Denied { retry_after_ms: 2000 }
+                } else {
+                    FromWorker::Failed { reason: "no finger".to_owned() }
+                };
+                self.workers.get_mut(&id).expect("it is there").0 = Doing::Exiting;
+                return self.tell(Event::Worker(id, message));
+            }
             // Nobody has guessed a password, and nobody is there to be told.
             Doing::Asking(_) if !has_login_screen => {
                 (Doing::Exiting, FromWorker::Failed { reason: "refused".to_owned() })
@@ -601,6 +641,8 @@ impl World {
         };
         let refused = matches!(message, FromWorker::Denied { .. });
         self.workers.get_mut(&id).expect("it is there").0 = next;
+        // From here on it is like any other.
+        self.methods.remove(&id);
         self.tell(Event::Worker(id, message));
         if refused && let Some(screen) = &mut self.greeter {
             // The worker tells the login screen, which asks for the same user.
@@ -699,6 +741,9 @@ impl World {
             for id in self.workers.keys().copied().collect::<Vec<_>>() {
                 // Nobody types the password, also if the login screen hangs.
                 let asks = matches!(self.workers.get(&id), Some((Doing::Asking(_), _)));
+                if asks && self.methods.contains(&id) {
+                    continue;
+                }
                 if !asks || self.greeter.is_none_or(|screen| screen.showing != Showing::Password(id)) {
                     self.work(id, true);
                 }
@@ -747,8 +792,11 @@ impl World {
             self.front,
             self.workers
         );
-        let waiting = |(doing, _): &(Doing, String)| !matches!(doing, Doing::Greeter | Doing::Desktop { .. });
-        let waiting = self.workers.values().filter(|worker| waiting(worker)).count();
+        let waiting = |id: &WorkerId, doing: &Doing| {
+            !matches!(doing, Doing::Greeter | Doing::Desktop { .. }) && !self.methods.contains(id)
+        };
+        let waiting = self.workers.iter().filter(|(id, (doing, _))| waiting(id, doing)).count();
+        assert!(self.methods.is_empty() || self.asks_for_password(), "somebody waits for a finger for nothing");
         assert!(waiting <= 1, "workers wait for nothing: {:?}", self.workers);
     }
 
@@ -821,6 +869,66 @@ fn a_login_and_a_logout() {
     // The same again changes nothing that would have to be written.
     world.log_in("alice");
     assert_eq!(world.saved, None);
+}
+
+#[test]
+fn a_finger_is_as_good_as_the_password() {
+    let mut world = World::new(with_fingerprint(rules()), false);
+    world.begin("alice");
+    let finger = *world.methods.first().expect("somebody waits for a finger");
+    world.work(finger, true);
+    assert!(!world.asks_for_password(), "the password is still waited for");
+    world.calm_down();
+    world.expect_a_way_on();
+    assert_eq!(world.desktops(), [(3, "alice")]);
+
+    // And the other way round.
+    world.come_to_front(LOGIN_VT);
+    world.begin("bob");
+    let password = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    let finger = *world.methods.first().unwrap();
+    assert!(password < finger);
+    world.work(password, true);
+    assert_eq!(world.workers[&finger].0, Doing::Exiting);
+    world.calm_down();
+    assert_eq!(world.desktops().len(), 2);
+}
+
+#[test]
+fn a_finger_has_a_few_tries_and_then_no_more() {
+    let mut world = World::new(with_fingerprint(rules()), false);
+    world.begin("alice");
+    let password = world.worker(|doing| matches!(doing, Doing::Asking(_)));
+    for left in [2, 1, 0] {
+        let finger = *world.methods.first().unwrap();
+        world.workers.get_mut(&finger).unwrap().0 = Doing::Exiting;
+        world.tell(Event::Worker(finger, FromWorker::Denied { retry_after_ms: 2000 }));
+        world.work(finger, true);
+        world.pass(Duration::from_millis(1900));
+        assert!(world.methods.is_empty(), "PAM's delay is not over");
+        world.pass(Duration::from_millis(200));
+        assert_eq!(world.methods.len(), usize::from(left > 0));
+    }
+    assert!(matches!(world.workers[&password].0, Doing::Asking(_)), "the password is not asked for any more");
+    // Somebody starts over, and may try again.
+    world.begin("alice");
+    world.pass(Duration::from_secs(3));
+    assert_eq!(world.methods.len(), 1);
+}
+
+#[test]
+fn a_reader_that_is_not_there_is_not_asked_again() {
+    for (lasted, again) in [(1, 0), (30, 1)] {
+        let mut world = World::new(with_fingerprint(rules()), false);
+        world.begin("alice");
+        world.pass(Duration::from_secs(lasted));
+        let finger = *world.methods.first().unwrap();
+        world.workers.get_mut(&finger).unwrap().0 = Doing::Exiting;
+        world.tell(Event::Worker(finger, FromWorker::Failed { reason: "no reader".to_owned() }));
+        world.work(finger, true);
+        world.pass(Duration::from_secs(1));
+        assert_eq!(world.methods.len(), again, "after {lasted} s");
+    }
 }
 
 #[test]
@@ -1656,6 +1764,7 @@ fn request() -> impl Strategy<Value = Request> {
         2 => prop_oneof![Just(None), Just(Some("s3".to_owned())), Just(Some("s4".to_owned()))].prop_map(Request::Switch),
         1 => Just(Request::Reload),
         1 => Just(Request::RestartGreeter),
+        1 => Just(Request::LoginScreenFor { uid: 1000 }),
     ]
 }
 
@@ -1711,7 +1820,10 @@ impl World {
             Surprise::Splash => self.plymouth_answers(),
             Surprise::DefaultTheme => self.want_default_theme(),
             Surprise::Power(action) => self.ask_for_power(action),
-            Surprise::Reload(reuse, again) => self.read_rules_again(Rules { reuse, ..autologin(again) }),
+            Surprise::Reload(reuse, again) => {
+                let methods = self.seat.rules.methods.clone();
+                self.read_rules_again(Rules { reuse, methods, ..autologin(again) });
+            }
             Surprise::Restart if self.over.is_none() => self.restart(),
             Surprise::Restart => {}
             Surprise::OrphanEnds => self.end_orphan(),
@@ -1737,11 +1849,13 @@ proptest! {
         at_boot: bool,
         has_splash: bool,
         is_foreign: bool,
+        has_reader: bool,
         surprises in prop::collection::vec(surprise(), 0..120),
     ) {
         let plymouth = if has_splash { Plymouth::Runs } else { Plymouth::Gone };
         let kind = if is_foreign { Foreign } else { Graphical };
-        let mut world = World::with(kind, autologin(true), at_boot, plymouth);
+        let rules = if has_reader { with_fingerprint(autologin(true)) } else { autologin(true) };
+        let mut world = World::with(kind, rules, at_boot, plymouth);
         for surprise in &surprises {
             world.surprise(surprise);
         }

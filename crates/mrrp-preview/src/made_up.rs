@@ -3,11 +3,12 @@
 
 use std::fs::{self, File};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use clap::ValueEnum;
 use mrrp_core::config::PowerAction;
-use mrrp_theme::{Layout, Phase, Request, Session, User, View};
+use mrrp_theme::{Layout, Phase, Request, Session, User, View, Words};
 use serde::Deserialize;
 
 const DEFAULT: &str = include_str!("../made-up.toml");
@@ -138,6 +139,7 @@ impl MadeUp {
 #[derive(Debug)]
 pub struct Play {
     data: MadeUp,
+    words: Rc<Words>,
     view: View,
     question: usize,
     /// What happens next, and how long from now.
@@ -145,7 +147,7 @@ pub struct Play {
 }
 
 impl Play {
-    pub fn new(data: MadeUp) -> Self {
+    pub fn new(data: MadeUp, words: Rc<Words>) -> Self {
         let avatar = |path: &String| {
             File::open(path).map(Into::into).inspect_err(|e| eprintln!("mrrp-preview: {path}: {e}")).ok()
         };
@@ -176,9 +178,13 @@ impl Play {
             host_name: data.hostname.clone(),
             ..View::default()
         };
-        let mut play = Self { data, view, question: 0, next: None };
+        let mut play = Self { data, words, view, question: 0, next: None };
         play.go_to(Moment::Prompt);
         play
+    }
+
+    pub fn words(&self) -> Rc<Words> {
+        self.words.clone()
     }
 
     pub fn view(&self) -> &View {
@@ -193,12 +199,12 @@ impl Play {
         self.next = None;
         let question = &self.data.prompts[self.question];
         self.view.phase = moment.phase();
-        self.view.prompt.clone_from(&question.text);
+        self.view.prompt = self.words.message(&question.text);
         self.view.prompt_secret = question.secret;
         self.view.can_start_clean = moment == Moment::Failed;
         self.view.message = match moment {
-            Moment::Failed => self.data.error.clone(),
-            Moment::Prompt => question.message.clone(),
+            Moment::Failed => self.words.message(&self.data.error),
+            Moment::Prompt => self.words.message(&question.message),
             _ => String::new(),
         };
     }
@@ -257,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_login_is_played() {
-        let mut play = Play::new(MadeUp::load(None).unwrap());
+        let mut play = Play::new(MadeUp::load(None).unwrap(), Rc::default());
         assert_eq!((play.view().users.len(), play.view().prompt.as_str()), (2, "Password"));
         assert_eq!(play.on(Request::Submit(WRONG.into())), None);
         assert_eq!(play.view().phase, Phase::Busy);
@@ -278,7 +284,7 @@ mod tests {
         let error = MadeUp::load(Some(&file)).unwrap_err();
         assert!(error.contains("line 2"), "{error}");
         fs::write(&file, "").unwrap();
-        assert_eq!(Play::new(MadeUp::load(Some(&file)).unwrap()).view().prompt, "Password");
+        assert_eq!(Play::new(MadeUp::load(Some(&file)).unwrap(), Rc::default()).view().prompt, "Password");
         fs::remove_file(file).unwrap();
     }
 }

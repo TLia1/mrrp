@@ -7,7 +7,7 @@
 //! cargo xtask golden [--update]
 //! cargo xtask lint
 //! cargo xtask deps
-//! cargo xtask dist
+//! cargo xtask dist [--for DISTRIBUTION]
 //! ```
 
 #![forbid(unsafe_code)]
@@ -61,7 +61,11 @@ enum Cli {
     /// Build what the packages install, and lay it out in target/dist.
     ///
     /// packaging/PKGBUILD makes packages of it.
-    Dist,
+    Dist {
+        /// The distribution whose PAM files it gets [default: Arch]
+        #[arg(long = "for", value_name = "DISTRIBUTION", value_parser = dist::DISTRIBUTIONS)]
+        distribution: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -95,7 +99,7 @@ fn main() -> ExitCode {
         Cli::Golden { update } => golden::run(update),
         Cli::Lint => lint(),
         Cli::Deps => deps::check(),
-        Cli::Dist => dist::run(),
+        Cli::Dist { distribution } => dist::run(distribution.as_deref()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

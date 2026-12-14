@@ -78,6 +78,6 @@ The built-in theme (M3, without a wallpaper) has its first frame 80 to 160 ms af
 ## Loading a theme
 
 1. Mrrp writes a root file of two lines: it exports `Greeter` from the theme's entry file and `Mrrp` from `@mrrp`. Re-exporting matters: a wrapper component that inherits from the theme would hide its options.
-2. It compiles that with `slint_interpreter::Compiler`, with `@mrrp` and `@mrrp-widgets` served from memory and the edition set to the theme's.
+2. It compiles that with `slint_interpreter::Compiler`, with `@mrrp` and `@mrrp-widgets` served from memory and the edition set to the theme's. The [translations](../themes.md#translations) are written into each `@tr()` as a file is read, so the compiler sees a theme in one language, and gettext is not needed at run time.
 3. The result is shared: each monitor gets its own instance of it, created in well under 1 ms. In the VM, reading and compiling a theme takes 21 to 78 ms, the most right after the boot, while the fonts are searched in another thread.
 4. Globals belong to an instance, so Mrrp sets every change of state on each one.

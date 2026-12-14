@@ -9,6 +9,8 @@ The `mrrp` command manages an installation, and `mrrp-preview` shows themes on t
 - [mrrp-preview](#mrrp-preview)
 - [The service](#the-service)
 
+The same is in the manual: `man mrrp`, `man mrrp-preview`, `man mrrpd`, `man mrrp.toml` and `man mrrp-theme`.
+
 `cargo xtask`, for those who work on Mrrp, is in [Development](development/README.md#xtask).
 
 ## Keys on the login screen
@@ -89,6 +91,7 @@ Shows a theme in a window. It is a package of its own, `mrrp-preview-git`, becau
 | `--size WIDTHxHEIGHT`, `--scale N`, `--monitors N` | The monitors: one of 1920x1080 without these |
 | `--moment MOMENT` | What the login screen is in the middle of: `idle`, `busy`, `prompt`, `starting` or `failed` |
 | `--notice` | Shows a notice, as for a broken `mrrp.toml` |
+| `--language NAME` | Shows it in another [language](themes.md#translations), such as `fr` |
 | `--no-fonts` | Uses only the font that is part of Mrrp |
 | `--screenshot FILE` | Writes one picture without opening a window |
 

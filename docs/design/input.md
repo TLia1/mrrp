@@ -32,7 +32,7 @@ Two things do not arrive as messages, and the greeter finds them out by itself:
 
 ## Keyboard
 
-- The layout comes from `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL` and `XKBOPTIONS` in `/etc/vconsole.conf`, which `localectl` writes. `input.layouts` overrides it.
+- The layout comes from `XKBLAYOUT`, `XKBVARIANT`, `XKBMODEL` and `XKBOPTIONS` in `/etc/vconsole.conf`, which `localectl` writes. On Debian that is `/etc/default/keyboard`. `input.layouts` overrides it.
 - All layouts are loaded into one keymap, so switching is instant. The active one belongs next to the password field: a wrong layout is the most common reason for a rejected password.
 - Dead keys and Compose need `xkb_compose`, or a password with `ê` cannot be typed on a French keyboard. The tables are in `/usr/share/X11/locale`, which belongs to libX11, so `mrrp doctor` checks that they exist.
 - libinput does not repeat keys. The greeter does it with a timer.
@@ -47,4 +47,4 @@ Two things do not arrive as messages, and the greeter finds them out by itself:
 
 ## Accessibility
 
-`display.scale`, large text and a high-contrast default theme are part of 1.0. A screen reader at the login screen is an open question: Slint's accessibility support is tied to its desktop backend, and Mrrp does not use that.
+`display.scale` makes everything larger, text included. A default theme with high contrast is meant for 1.0 and not there yet. A screen reader at the login screen is an open question: Slint's accessibility support is tied to its desktop backend, and Mrrp does not use that.

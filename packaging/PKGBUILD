@@ -75,14 +75,17 @@ package_mrrp-git() {
     systemd-libs
   )
   optdepends=(
+    'fprintd: logging in with a finger'
     'libx11: dead keys and Compose on the login screen'
     'mrrp-preview-git: shows themes in a window'
+    'xorg-server: X11 sessions'
   )
   provides=("mrrp=$pkgver")
   conflicts=(mrrp)
   backup=(
     etc/pam.d/mrrp
     etc/pam.d/mrrp-autologin
+    etc/pam.d/mrrp-fingerprint
     etc/pam.d/mrrp-greeter
   )
   install=mrrp.install
