@@ -9,7 +9,7 @@ use super::*;
 
 const LOGIN_VT: u32 = 1;
 
-use GreeterKind::{Graphical, Text};
+use GreeterKind::{DefaultTheme, Foreign, Graphical, Text};
 
 /// A session that Mrrp has not started.
 const FOREIGN_VT: u32 = 2;
@@ -38,6 +38,8 @@ fn rules() -> Rules {
         environment: Environment::LoginShell,
         default_session: None,
         autologin: None,
+        power: vec![PowerAction::Suspend],
+        foreign: false,
     }
 }
 
@@ -129,6 +131,8 @@ struct World {
     /// Reasons for a login screen to leave that the world cannot see.
     may_leave: bool,
     saved: Option<State>,
+    /// What the login screen was told last.
+    logged_in: Vec<String>,
     over: Option<Action>,
 }
 
@@ -140,7 +144,8 @@ impl World {
     fn with(greeter: GreeterKind, rules: Rules, at_boot: bool, plymouth: Plymouth) -> Self {
         let now = Instant::now();
         let reuse = rules.reuse;
-        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, greeter, at_boot, splash: true };
+        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, text: greeter == Text, at_boot, splash: true };
+        let rules = Rules { foreign: greeter == Foreign, ..rules };
         let mut world = Self {
             seat: Seat::new(start, rules, State::default(), now),
             now,
@@ -158,6 +163,7 @@ impl World {
             waiting_for_login_vt: None,
             may_leave: false,
             saved: None,
+            logged_in: Vec::new(),
             over: None,
         };
         world.tell(Event::Time);
@@ -206,7 +212,8 @@ impl World {
             Action::StartGreeter(id, kind) => {
                 assert!(self.greeter.is_none(), "two login screens");
                 assert!(std::mem::take(&mut self.vt_is_held), "VT {LOGIN_VT} was nobody's");
-                assert!(kind == Graphical || self.plymouth == Plymouth::Gone, "the splash hides the text greeter");
+                let is_hidden = !kind.is_ours_to_see() && self.plymouth != Plymouth::Gone;
+                assert!(!is_hidden, "the splash hides the text greeter");
                 let showing = Showing::Name;
                 let screen =
                     Screen { id, kind, showing, drawn: false, frozen: false, quiet_until: None, watches: None };
@@ -255,6 +262,9 @@ impl World {
                 }
             }
             Action::Unlock(session) => assert!(session.starts_with('s')),
+            Action::Power(action) => {
+                assert!(action == PowerAction::Suspend && self.front == LOGIN_VT, "nobody may do that");
+            }
             Action::Save(state) => self.saved = Some(state),
             Action::DescribeVt(_) | Action::Log(_) => {}
             Action::Exit | Action::GiveUp(_) => self.over = Some(action),
@@ -263,7 +273,7 @@ impl World {
 
     fn greeter_hears(&mut self, message: ToGreeter) -> Option<Event> {
         if message == ToGreeter::Exit {
-            let blind = self.greeter.is_some_and(|screen| screen.kind == Text || screen.watches.is_none());
+            let blind = self.greeter.is_some_and(|screen| !screen.kind.is_ours_to_see() || screen.watches.is_none());
             let settled = |doing: &Doing| match *doing {
                 Doing::Desktop { vt, since, drawn } => {
                     let seen = if blind { Some(since) } else { drawn };
@@ -279,12 +289,21 @@ impl World {
         }
         let awaits_picture =
             self.workers.values().any(|(doing, _)| matches!(doing, Doing::Desktop { drawn: None, .. }));
+        let has_session = |user: &String| self.desktops().iter().any(|(_, other)| other == user);
+        if let ToGreeter::LoggedIn(users) = &message {
+            assert!(users.iter().all(has_session), "{users:?} are not logged in");
+        }
         let screen = self.greeter.as_mut().expect("somebody to talk to");
         if screen.frozen {
             return None;
         }
         match message {
             ToGreeter::Hello { .. } => {}
+            ToGreeter::LoggedIn(users) => {
+                assert!(screen.kind.is_ours_to_see());
+                self.logged_in = users;
+            }
+            ToGreeter::Notice(_) => assert_ne!(screen.kind, Graphical, "what is wrong with it?"),
             ToGreeter::Conversation { .. } => unreachable!("the seat does not see sockets"),
             ToGreeter::Starting { vt, .. } => {
                 screen.showing = Showing::Goodbye;
@@ -408,7 +427,9 @@ impl World {
             return;
         }
         *drawn = Some(self.now);
-        if let Some(screen) = self.screen().filter(|screen| screen.kind == Graphical && screen.watches == Some(front)) {
+        if let Some(screen) =
+            self.screen().filter(|screen| screen.kind.is_ours_to_see() && screen.watches == Some(front))
+        {
             let id = screen.id;
             self.tell(Event::Greeter(id, FromGreeter::Covered));
         }
@@ -428,7 +449,11 @@ impl World {
                 let vt = self.workers.values().find_map(running);
                 let vt = vt.or((user == FOREIGN_USER).then_some(FOREIGN_VT));
                 let running = vt.map(|vt| Running { id: format!("s{vt}"), vt });
-                let session = login.session.unwrap_or_else(|| self::id("first"));
+                let session = match login.session {
+                    Wanted::Any => Some(self::id("first")),
+                    Wanted::This(id) => Some(id),
+                    Wanted::Program => None,
+                };
                 (Doing::Accepted, FromWorker::Accepted { user, session, running })
             }
             // Nobody has guessed a password, and nobody is there to be told.
@@ -484,9 +509,12 @@ impl World {
         let attempt = self.attempts + 1;
         let Some(screen) = self.screen().filter(|screen| screen.showing != Showing::Goodbye) else { return };
         screen.showing = Showing::Waiting(attempt);
-        let id = screen.id;
+        let (id, user) = (screen.id, user.to_owned());
+        let begin = match screen.kind {
+            Foreign => FromGreeter::BeginForeign { attempt, user },
+            _ => FromGreeter::Begin { attempt, user, session: id_of_mango(), clean: false },
+        };
         self.attempts = attempt;
-        let begin = FromGreeter::Begin { attempt, user: user.to_owned(), session: id_of_mango(), clean: false };
         self.tell(Event::Greeter(id, begin));
     }
 
@@ -505,6 +533,21 @@ impl World {
         }
     }
 
+    /// Ctrl+Alt+Backspace.
+    fn want_default_theme(&mut self) {
+        if let Some(&mut Screen { id, kind: Graphical | DefaultTheme, .. }) = self.screen() {
+            self.may_leave = true;
+            self.tell(Event::Greeter(id, FromGreeter::DefaultTheme));
+            self.may_leave = false;
+        }
+    }
+
+    fn ask_for_power(&mut self, action: PowerAction) {
+        if let Some(&mut Screen { id, .. }) = self.screen() {
+            self.tell(Event::Greeter(id, FromGreeter::Power(action)));
+        }
+    }
+
     fn freeze(&mut self) {
         if let Some(screen) = self.screen() {
             screen.frozen = true;
@@ -513,6 +556,7 @@ impl World {
 
     fn read_rules_again(&mut self, rules: Rules) {
         self.reuse = rules.reuse;
+        let rules = Rules { foreign: self.seat.rules.foreign, ..rules };
         self.may_leave = self.front != LOGIN_VT;
         self.tell(Event::Rules(rules));
         self.may_leave = false;
@@ -743,7 +787,7 @@ fn an_autologin_unlocks_nothing() {
     for rules in [rules(), autologin(true)] {
         let now = Instant::now();
         let without_password = rules.autologin.is_some();
-        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, greeter: Graphical, at_boot: true, splash: false };
+        let start = Start { vt: LOGIN_VT, front: LOGIN_VT, text: false, at_boot: true, splash: false };
         let mut seat = Seat::new(start, rules, State::default(), now);
         let mut actions = seat.on(Event::Time, now);
         if !without_password {
@@ -756,7 +800,7 @@ fn an_autologin_unlocks_nothing() {
             _ => None,
         });
         let running = Some(Running { id: "s1".into(), vt: FOREIGN_VT });
-        let accepted = FromWorker::Accepted { user: "alice".into(), session: id_of_mango(), running };
+        let accepted = FromWorker::Accepted { user: "alice".into(), session: Some(id_of_mango()), running };
         let actions = seat.on(Event::Worker(started.unwrap(), accepted), now);
         assert!(actions.contains(&Action::Activate(FOREIGN_VT)), "{actions:?}");
         assert_eq!(actions.contains(&Action::Unlock("s1".into())), !without_password, "{actions:?}");
@@ -809,32 +853,103 @@ fn a_text_greeter_that_always_fails_ends_the_daemon() {
 }
 
 #[test]
-fn a_graphical_login_screen_that_crashes_twice_makes_room_for_the_text_greeter() {
-    let mut world = World::new(rules(), false);
-    let kind = |world: &World| world.greeter.unwrap().kind;
-    // However long each has lasted: it may be the password that does it.
-    for expected in [Graphical, Graphical, Text] {
-        world.calm_down();
-        assert_eq!(kind(&world), expected);
-        world.expect_a_way_on();
-        if expected == Graphical {
-            world.end(world.greeter.unwrap().id);
+fn a_login_screen_that_crashes_makes_room_for_a_simpler_one() {
+    for first in [Graphical, Foreign] {
+        let mut world = World::with(first, rules(), false, Plymouth::Gone);
+        let kind = |world: &World| world.greeter.unwrap().kind;
+        // However long each has lasted: it may be the password that does it.
+        for expected in [first, DefaultTheme, Text] {
+            world.calm_down();
+            assert_eq!(kind(&world), expected);
+            world.expect_a_way_on();
+            if expected != Text {
+                world.end(world.greeter.unwrap().id);
+            }
         }
-    }
-    // It stays, also after it was used, until somebody has repaired something.
-    world.log_in("alice");
-    assert_eq!(kind(&world), Text);
-    world.read_rules_again(rules());
-    world.calm_down();
-    assert_eq!(kind(&world), Graphical);
-    // A login in between is a sign that it works.
-    for _ in 0..3 {
-        world.come_to_front(LOGIN_VT);
+        // It stays, also after it was used, until somebody has repaired something.
+        world.log_in("alice");
+        assert_eq!(kind(&world), Text);
+        world.read_rules_again(rules());
+        world.calm_down();
+        assert_eq!(kind(&world), first);
+        // A theme that has failed once is not tried again before that.
         world.end(world.greeter.unwrap().id);
         world.calm_down();
-        world.log_in("alice");
-        assert_eq!(kind(&world), Graphical);
+        world.come_to_front(LOGIN_VT);
+        world.log_in("bob");
+        assert_eq!(kind(&world), DefaultTheme);
     }
+}
+
+#[test]
+fn somebody_can_ask_for_the_default_theme() {
+    let mut world = World::new(rules(), false);
+    let kind = |world: &World| world.greeter.unwrap().kind;
+    world.calm_down();
+    world.begin("alice");
+    world.want_default_theme();
+    world.calm_down();
+    assert_eq!((kind(&world), world.greeter.unwrap().showing), (DefaultTheme, Showing::Name));
+    world.expect_a_way_on();
+    // Once is enough.
+    let id = world.greeter.unwrap().id;
+    world.want_default_theme();
+    world.calm_down();
+    assert_eq!(world.greeter.unwrap().id, id);
+    // For this login, and not for the next person.
+    world.log_in("alice");
+    assert_eq!(kind(&world), Graphical);
+
+    // A session that starts has the last word.
+    let mut world = World::new(rules(), false);
+    start_a_session(&mut world);
+    let id = world.greeter.unwrap().id;
+    world.want_default_theme();
+    assert_eq!((world.greeter.unwrap().id, world.workers[&id].0.clone()), (id, Doing::Greeter));
+}
+
+#[test]
+fn only_what_the_configuration_names_is_done_with_the_computer() {
+    let mut world = World::new(rules(), false);
+    let id = world.greeter.unwrap().id;
+    let mut does = |front, action| {
+        world.seat.on(Event::Front(front), world.now);
+        let actions = world.seat.on(Event::Greeter(id, FromGreeter::Power(action)), world.now);
+        actions.contains(&Action::Power(action))
+    };
+    assert!(does(LOGIN_VT, PowerAction::Suspend));
+    assert!(!does(LOGIN_VT, PowerAction::PowerOff));
+    assert!(!does(TEXT_VT, PowerAction::Suspend), "nobody has pressed that");
+}
+
+#[test]
+fn only_a_foreign_login_screen_brings_a_command() {
+    for (kind, may) in [(Graphical, false), (Foreign, true), (Text, false)] {
+        let mut world = World::with(kind, rules(), false, Plymouth::Gone);
+        world.read_rules_again(rules());
+        let id = world.greeter.unwrap().id;
+        let begin = FromGreeter::BeginForeign { attempt: 1, user: "alice".into() };
+        let actions = world.seat.on(Event::Greeter(id, begin), world.now);
+        assert_eq!(actions.iter().any(|action| matches!(action, Action::StartLogin { .. })), may, "{actions:?}");
+    }
+    let mut world = World::with(Foreign, rules(), false, Plymouth::Gone);
+    world.log_in("alice");
+    world.expect_a_way_on();
+    assert_eq!(world.desktops(), [(3, "alice")]);
+    let saved = world.saved.unwrap();
+    assert_eq!((saved.last_user.as_deref(), saved.last_session.len()), (Some("alice"), 0));
+}
+
+#[test]
+fn the_login_screen_knows_who_is_logged_in() {
+    let mut world = World::new(rules(), false);
+    world.log_in("bob");
+    assert_eq!(world.logged_in, ["bob"]);
+    world.come_to_front(LOGIN_VT);
+    world.log_in("alice");
+    assert_eq!(world.logged_in, ["alice", "bob"]);
+    world.log_out();
+    assert_eq!(world.logged_in, ["bob"]);
 }
 
 #[test]
@@ -848,7 +963,7 @@ fn a_login_screen_that_hangs_is_replaced() {
     world.pass(PING_EVERY);
     assert_eq!(world.workers[&first].0, Doing::Exiting);
     world.calm_down();
-    assert_eq!(world.greeter.unwrap().kind, Text);
+    assert_eq!(world.greeter.unwrap().kind, DefaultTheme);
     world.expect_a_way_on();
 }
 
@@ -862,7 +977,7 @@ fn a_login_screen_that_shows_nothing_is_replaced() {
     world.pass(ANSWER_LIMIT);
     assert_eq!(world.workers[&first].0, Doing::Exiting);
     world.calm_down();
-    assert_eq!(world.greeter.unwrap().kind, Text);
+    assert_eq!(world.greeter.unwrap().kind, DefaultTheme);
 }
 
 #[test]
@@ -1058,10 +1173,9 @@ fn the_text_greeter_needs_the_screen_of_the_splash() {
     // Also if it takes over from the graphical one.
     let mut world = World::with(Graphical, rules(), false, Plymouth::Runs);
     world.plymouth_answers();
-    for _ in 0..GRAPHICAL_TRIES {
+    for _ in 0..2 {
         assert_eq!(world.plymouth, Plymouth::Holds);
         world.end(world.greeter.unwrap().id);
-        world.pass(GREETER_PAUSE);
     }
     assert!(world.greeter.is_none());
     world.plymouth_answers();
@@ -1113,6 +1227,8 @@ enum Surprise {
     Freeze,
     Splash,
     Reload(bool, bool),
+    DefaultTheme,
+    Power(PowerAction),
 }
 
 fn surprise() -> impl Strategy<Value = Surprise> {
@@ -1130,6 +1246,8 @@ fn surprise() -> impl Strategy<Value = Surprise> {
         1 => Just(Freeze),
         1 => Just(Splash),
         1 => any::<(bool, bool)>().prop_map(|(reuse, again)| Reload(reuse, again)),
+        1 => Just(DefaultTheme),
+        1 => prop_oneof![Just(PowerAction::Suspend), Just(PowerAction::Restart)].prop_map(Power),
     ]
 }
 
@@ -1160,6 +1278,8 @@ impl World {
             Surprise::Goodbye => self.say_goodbye(),
             Surprise::Freeze => self.freeze(),
             Surprise::Splash => self.plymouth_answers(),
+            Surprise::DefaultTheme => self.want_default_theme(),
+            Surprise::Power(action) => self.ask_for_power(action),
             Surprise::Reload(reuse, again) => self.read_rules_again(Rules { reuse, ..autologin(again) }),
         }
     }
@@ -1173,10 +1293,12 @@ proptest! {
     fn whatever_happens_there_is_a_way_on(
         at_boot: bool,
         has_splash: bool,
+        is_foreign: bool,
         surprises in prop::collection::vec(surprise(), 0..120),
     ) {
         let plymouth = if has_splash { Plymouth::Runs } else { Plymouth::Gone };
-        let mut world = World::with(Graphical, autologin(true), at_boot, plymouth);
+        let kind = if is_foreign { Foreign } else { Graphical };
+        let mut world = World::with(kind, autologin(true), at_boot, plymouth);
         for surprise in &surprises {
             world.surprise(surprise);
         }

@@ -1,8 +1,9 @@
 //! `cargo xtask`: run Mrrp in a virtual machine, and check the code.
 //!
 //! ```text
-//! cargo xtask vm   [--shell] [--window] [--gpu]
-//! cargo xtask test [SCENARIO…]
+//! cargo xtask vm     [--shell] [--window] [--gpu] [--theme NAME]
+//! cargo xtask test   [SCENARIO…]
+//! cargo xtask golden [--update]
 //! cargo xtask lint
 //! cargo xtask deps
 //! ```
@@ -11,6 +12,7 @@
 
 mod cpio;
 mod deps;
+mod golden;
 mod kernel;
 mod scenarios;
 mod vm;
@@ -34,6 +36,14 @@ enum Cli {
     ///
     /// Each leaves its files in a folder of its own in target/vm/test.
     Test(TestArgs),
+    /// Draw the bundled themes and compare them with the pictures in tests/golden.
+    ///
+    /// What was drawn is in target/golden.
+    Golden {
+        /// Keep what was drawn as the new pictures.
+        #[arg(long)]
+        update: bool,
+    },
     /// rustfmt check and Clippy (warnings denied), also for the fuzz targets, and `deps`.
     Lint,
     /// Check that nothing but a short list of crates ends up in mrrpd.
@@ -51,6 +61,9 @@ struct VmArgs {
     /// A virtual graphics card with OpenGL, drawn by this computer's GPU.
     #[arg(long)]
     gpu: bool,
+    /// The theme in the VM's mrrp.toml: one of those in themes/.
+    #[arg(long, value_name = "NAME")]
+    theme: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -64,6 +77,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse() {
         Cli::Vm(args) => vm::run(&args),
         Cli::Test(args) => scenarios::run(&args.scenarios),
+        Cli::Golden { update } => golden::run(update),
         Cli::Lint => lint(),
         Cli::Deps => deps::check(),
     };

@@ -4,10 +4,12 @@
 //! Nothing here knows of sockets or screens. Events go in, and [`Step`]s come
 //! out.
 
+use std::collections::HashMap;
+
 use mrrp_core::message::{Prompt, ToGreeter, Zeroizing};
 use mrrp_core::offer::Offer;
 use mrrp_core::session::{Kind, SessionId};
-use mrrp_theme::{Choices, Phase, Request, Session, User, View};
+use mrrp_theme::{Choices, Phase, Picture, Request, Session, User, View};
 
 /// PAM takes answers of up to 511 bytes.
 const LONGEST_ANSWER: usize = 511;
@@ -39,6 +41,7 @@ struct Entry {
     /// None: whoever types their name.
     name: Option<String>,
     label: String,
+    avatar: Option<Picture>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,24 +85,29 @@ pub struct Login {
     /// The worker has explained itself, so "wrong password" would mislead.
     explained: bool,
     can_start_clean: bool,
+    /// Who has a session already.
+    logged_in: Vec<String>,
     steps: Vec<Step>,
 }
 
 impl Login {
     /// `others` is whether people may log in whom the list leaves out.
-    pub fn new(offer: Offer, others: bool) -> Self {
-        let label = |name: &str, full_name: &Option<String>| full_name.clone().unwrap_or_else(|| name.to_owned());
+    pub fn new(offer: Offer, others: bool, mut avatars: HashMap<String, Picture>) -> Self {
+        let mut entry = |name: &str, label: &str| {
+            let avatar = avatars.remove(name);
+            Entry { name: Some(name.to_owned()), label: label.to_owned(), avatar }
+        };
         let mut entries: Vec<Entry> = offer
             .people
             .iter()
-            .map(|person| Entry { name: Some(person.name.clone()), label: label(&person.name, &person.full_name) })
+            .map(|person| entry(&person.name, person.full_name.as_ref().unwrap_or(&person.name)))
             .collect();
-        if entries.is_empty() {
-            entries
-                .extend(offer.preselected.iter().map(|name| Entry { name: Some(name.clone()), label: name.clone() }));
-            entries.push(Entry { name: None, label: "Other…".to_owned() });
-        } else if others {
-            entries.push(Entry { name: None, label: "Other…".to_owned() });
+        let nobody_is_listed = entries.is_empty();
+        if nobody_is_listed {
+            entries.extend(offer.preselected.iter().map(|name| entry(name, name)));
+        }
+        if nobody_is_listed || others {
+            entries.push(Entry { name: None, label: "Other…".to_owned(), avatar: None });
         }
         let is_preselected = |entry: &Entry| entry.name.is_some() && entry.name == offer.preselected;
         let user = entries.iter().position(is_preselected).unwrap_or(0);
@@ -117,6 +125,7 @@ impl Login {
             failed: false,
             explained: false,
             can_start_clean: false,
+            logged_in: Vec::new(),
             steps: Vec::new(),
         }
     }
@@ -155,8 +164,8 @@ impl Login {
             Request::SelectUser(user) => self.select(Choices { user, ..self.choices }),
             Request::Submit(answer) => self.submit(Zeroizing::new(answer.to_string())),
             Request::Cancel => self.cancel(),
-            // The keyboard's business.
-            Request::NextLayout => {}
+            // The keyboard's business, and the daemon's.
+            Request::NextLayout | Request::Power(_) => {}
         }
     }
 
@@ -309,7 +318,12 @@ impl Login {
                 self.failed = false;
             }
             ToGreeter::Failed { reason, log } => self.on_failed(&reason, &log),
-            ToGreeter::Hello { .. } | ToGreeter::Conversation { .. } | ToGreeter::Exit | ToGreeter::Ping => {}
+            ToGreeter::LoggedIn(users) => self.logged_in = users,
+            ToGreeter::Hello { .. }
+            | ToGreeter::Conversation { .. }
+            | ToGreeter::Exit
+            | ToGreeter::Ping
+            | ToGreeter::Notice(_) => {}
         }
     }
 
@@ -366,6 +380,8 @@ impl Login {
                     self.fail("Wrong name or password.".to_owned());
                 }
             }
+            // Only for a login screen that has not said what it wants.
+            Prompt::Program => {}
         }
     }
 
@@ -403,7 +419,9 @@ impl Login {
     fn described(&self, index: usize, entry: &Entry) -> User {
         let typed = self.typed.as_ref().filter(|_| index == self.choices.user);
         let label = typed.unwrap_or(&entry.label).clone();
-        User { name: entry.name.clone().unwrap_or_default(), label }
+        let name = entry.name.clone().unwrap_or_default();
+        let is_logged_in = self.logged_in.contains(typed.unwrap_or(&name));
+        User { name, label, avatar: entry.avatar.clone().filter(|_| typed.is_none()), is_logged_in }
     }
 
     /// The sessions there are, which never change.
@@ -425,6 +443,8 @@ fn printable(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use mrrp_core::config::Config;
     use mrrp_core::offer::Person;
     use mrrp_core::session::Session as Installed;
@@ -440,7 +460,10 @@ mod tests {
         let mut remembered = State::default();
         remembered.remember("alice", Some(&id("sway")));
         remembered.remember("bob", None);
-        let people = people.iter().map(|name| Person { name: (*name).to_owned(), full_name: None }).collect();
+        let people = people
+            .iter()
+            .map(|name| Person { name: (*name).to_owned(), full_name: None, home: PathBuf::new() })
+            .collect();
         let installed = |name: &&str| Installed {
             id: id(name),
             label: name.to_uppercase(),
@@ -454,7 +477,7 @@ mod tests {
 
     /// Remembers bob as the last user, and sway as alice's last session.
     fn login() -> Login {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango", "sway"]), false);
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango", "sway"]), false, HashMap::new());
         login.start();
         login
     }
@@ -617,7 +640,7 @@ mod tests {
     #[test]
     fn a_name_can_be_typed() {
         // Nobody is named, and two people have been here.
-        let mut login = Login::new(offer(&["alice"; 20], &["mango", "sway"]), false);
+        let mut login = Login::new(offer(&["alice"; 20], &["mango", "sway"]), false, HashMap::new());
         login.start();
         let offered: Vec<String> = view(&login).users.into_iter().map(|user| user.label).collect();
         assert_eq!(offered, ["Other…"; 0]);
@@ -639,7 +662,7 @@ mod tests {
 
     #[test]
     fn those_who_are_not_listed_type_their_name() {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), true);
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), true, HashMap::new());
         login.start();
         assert_eq!(view(&login).users.len(), 3);
         login.steps();
@@ -673,7 +696,7 @@ mod tests {
 
     #[test]
     fn what_the_daemon_says_first_comes_before_the_first_attempt() {
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false);
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new());
         login.daemon(ToGreeter::Autologin { user: "alice".to_owned(), splash: true });
         login.start();
         assert_eq!(login.steps(), [Step::HangUp]);
@@ -688,7 +711,7 @@ mod tests {
         assert_eq!(login.steps(), steps);
         assert!(!login.needs_nobody());
 
-        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false);
+        let mut login = Login::new(offer(&["alice", "bob"], &["mango"]), false, HashMap::new());
         login.daemon(ToGreeter::Failed { reason: "It ended.".to_owned(), log: Vec::new() });
         login.start();
         assert_eq!(login.steps(), begin(1, "bob", "mango", false));
@@ -696,8 +719,18 @@ mod tests {
     }
 
     #[test]
+    fn who_is_logged_in_has_a_mark() {
+        let mut login = login();
+        login.daemon(ToGreeter::LoggedIn(vec!["bob".to_owned(), "root".to_owned()]));
+        let marks: Vec<bool> = view(&login).users.iter().map(|user| user.is_logged_in).collect();
+        assert_eq!(marks, [false, true]);
+        login.daemon(ToGreeter::LoggedIn(Vec::new()));
+        assert!(!view(&login).users[1].is_logged_in);
+    }
+
+    #[test]
     fn without_a_session_there_is_nothing_to_ask() {
-        let mut login = Login::new(offer(&["alice"], &[]), false);
+        let mut login = Login::new(offer(&["alice"], &[]), false, HashMap::new());
         login.start();
         submit(&mut login, "pw");
         login.request(Request::Cancel);

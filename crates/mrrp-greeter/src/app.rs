@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use libseat::SeatEvent;
-use mrrp_core::config::{self, Config, Numlock};
+use mrrp_core::config::{self, Config, Numlock, Options, Problem, Severity};
 use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter};
 use mrrp_core::seat::CARD_WAIT;
 use mrrp_core::session::Locale;
@@ -19,18 +19,18 @@ use mrrp_sys::clock::{Alarm, Formatter, Ring};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::socket::Socket;
 use mrrp_sys::{During, log, login_screen, process, terminal};
-use mrrp_theme::{Fonts, Layout, Request, Theme, View};
-use slint::platform::{duration_until_next_timer_update, set_platform, update_timers_and_animations};
+use mrrp_theme::{Fonts, Images, Layout, Outside, Request, Source, Theme, View, Windows};
+use slint::platform::{duration_until_next_timer_update, update_timers_and_animations};
 
 use crate::cards::{self, Watch};
 use crate::cover::Cover;
-use crate::display::Windows;
 use crate::input::{Happening, Input};
 use crate::keyboard::Keyboard;
 use crate::layouts::Names;
 use crate::login::{Login, Step};
 use crate::screens::{Drawn, Screens};
 use crate::seat::Seat;
+use crate::{avatars, power, sandbox};
 
 // What the poller knows the descriptors by.
 const DAEMON: u64 = 0;
@@ -57,22 +57,44 @@ const QUIET: Duration = Duration::from_secs(5);
 /// How long libseat has to explain why an input device stopped working.
 const DOUBT: Duration = Duration::from_millis(50);
 
-/// Shows the login screen until the daemon wants it gone.
-pub fn run(started: Instant) -> io::Result<()> {
+/// Shows the login screen until the daemon wants it gone. With
+/// `with_default_theme`, the one in `mrrp.toml` is of no use.
+pub fn run(started: Instant, with_default_theme: bool) -> io::Result<()> {
     let daemon: Channel<FromGreeter, ToGreeter> = process::inherited_socket()?.into();
     process::forbid_core_dumps().during("forbidding core dumps")?;
     let Some(remembered) = login_screen::greeting(&daemon)? else { return Ok(()) };
+
+    // First all that cannot be had from inside of the sandbox.
+    let (config, problems) = Config::load();
+    let mut notices: Vec<String> = config::summary(&problems).into_iter().collect();
+    let (source, options) = match Source::find(&config.greeter.theme) {
+        Ok(source) if !with_default_theme => (source, config.theme_options.clone()),
+        Err(e) if !with_default_theme => {
+            log!("{e}");
+            notices.insert(0, format!("This is the default theme: {e}."));
+            (Source::built_in(), Options::new())
+        }
+        _ => (Source::built_in(), Options::new()),
+    };
+    let outside = Outside::open(&options);
+    let offer = login_screen::offer(&config, remembered);
+    let avatars = avatars::find(&offer.people);
+    let names = Names::find(&config.input.layouts);
+    let formatter = Formatter::new(Locale::name_for("LC_TIME").as_deref())?;
+    let host_name = login_screen::host_name();
+    let power = power::offered(&config.greeter.power);
+    let seat = Seat::open().during("opening the seat")?;
+    sandbox::enter(source.folder());
+
     // The slowest part after a boot, and it needs nothing from the rest.
     let fonts = thread::spawn(Fonts::find);
-    let (config, problems) = Config::load();
     // The theme does not need the screens yet, and they may take a while.
-    let theme = Theme::built_in().map_err(io::Error::other)?;
+    let theme = load_theme(source, &options, outside, &mut notices)?;
 
     let requests = Rc::new(RefCell::new(Vec::new()));
     let asks = requests.clone();
     let asks: Rc<dyn Fn(Request)> = Rc::new(move |request| asks.borrow_mut().push(request));
 
-    let seat = Seat::open().during("opening the seat")?;
     let poller = Rc::new(Poller::new()?);
     let watch = Watch::new().during("listening to udev")?;
     let alarm = Alarm::new()?;
@@ -83,20 +105,12 @@ pub fn run(started: Instant) -> io::Result<()> {
 
     // They know other names than the list.
     let others = !config.users.hide.is_empty() || config.users.allow_root;
-    let login = Login::new(login_screen::offer(&config, remembered), others);
-    let names = Names::find(&config.input.layouts);
+    let login = Login::new(offer, others, avatars);
     let layouts = names.list().into_iter().map(|(id, label)| Layout { id, label }).collect();
-    let view = View {
-        sessions: login.sessions(),
-        layouts,
-        notice: config::summary(&problems).unwrap_or_default(),
-        host_name: login_screen::host_name(),
-        ..View::default()
-    };
-    let windows = Windows::default();
+    let view = View { sessions: login.sessions(), layouts, host_name, power, ..View::default() };
     let fonts = fonts.join().map_err(|_| io::Error::other("the fonts cannot be read"))?;
     fonts.install().map_err(io::Error::other)?;
-    set_platform(Box::new(windows.clone())).map_err(io::Error::other)?;
+    let windows = Windows::install().map_err(io::Error::other)?;
     let now = Instant::now();
     let app = App {
         screens: Screens::new(&seat, (&poller, CARDS), (theme, windows), asks, &config),
@@ -106,12 +120,14 @@ pub fn run(started: Instant) -> io::Result<()> {
         seat,
         watch,
         alarm,
-        formatter: Formatter::new(Locale::name_for("LC_TIME").as_deref())?,
+        formatter,
         input: None,
         names,
         config,
         login,
         view,
+        notices,
+        theme_problems: 0,
         requests,
         started,
         is_ours: false,
@@ -127,6 +143,26 @@ pub fn run(started: Instant) -> io::Result<()> {
         last_input: now,
     };
     app.run()
+}
+
+/// Loads the theme, or the one that is built in if it is broken.
+fn load_theme(source: Source, options: &Options, outside: Outside, notices: &mut Vec<String>) -> io::Result<Theme> {
+    let cache = || Some(sandbox::CACHE.into());
+    let name = source.name().to_owned();
+    let started = Instant::now();
+    let problems = match Theme::load(source, options, Images::new(outside, cache())) {
+        Ok(theme) => {
+            log!("the theme is {name}, loaded in {} ms", started.elapsed().as_millis());
+            return Ok(theme);
+        }
+        Err(problems) => problems,
+    };
+    problems.iter().for_each(|problem| log!("{}", problem.in_full()));
+    let why = config::summary(&problems).unwrap_or_default();
+    notices.insert(0, format!("The theme {name} cannot be used. {why}"));
+    let images = Images::new(Outside::default(), cache());
+    Theme::load(Source::built_in(), &Options::new(), images)
+        .map_err(|problems| io::Error::other(config::summary(&problems).unwrap_or_default()))
 }
 
 struct App {
@@ -145,6 +181,10 @@ struct App {
     login: Login,
     /// What all screens show.
     view: View,
+    /// What whoever looks after this computer should know.
+    notices: Vec<String>,
+    /// How many of the theme's problems have been reported.
+    theme_problems: usize,
     /// What the themes have asked for.
     requests: Rc<RefCell<Vec<Request>>>,
     started: Instant,
@@ -193,6 +233,7 @@ impl App {
             let now = Instant::now();
             self.doubt(now)?;
             self.look_around(now)?;
+            self.report_theme();
             self.pass_time(now)?;
             self.take_steps()?;
             self.show(now)?;
@@ -348,6 +389,16 @@ impl App {
         Ok(())
     }
 
+    /// Which options do not fit is only known when the theme is there.
+    fn report_theme(&mut self) {
+        let problems = self.screens.theme_problems();
+        let new = problems.get(self.theme_problems..).unwrap_or_default();
+        new.iter().for_each(|problem| log!("{}", problem.in_full()));
+        let errors: Vec<Problem> = new.iter().filter(|p| p.severity == Severity::Error).cloned().collect();
+        self.notices.extend(config::summary(&errors));
+        self.theme_problems = problems.len();
+    }
+
     /// What happens because enough time has gone by.
     fn pass_time(&mut self, now: Instant) -> io::Result<()> {
         if !self.may_draw(now) {
@@ -433,6 +484,7 @@ impl App {
 
     fn show(&mut self, now: Instant) -> io::Result<()> {
         self.login.show(&mut self.view);
+        self.view.notice = self.notices.join("  ·  ");
         if let Some(input) = &self.input {
             self.view.layout = input.keyboard.layout();
             self.view.caps_lock = input.keyboard.caps_lock();
@@ -518,6 +570,10 @@ impl App {
                 }
                 continue;
             }
+            // Before the theme hears of it, if that does anything at all.
+            if happening == Happening::DefaultTheme {
+                self.daemon.send(&FromGreeter::DefaultTheme)?;
+            }
             // A key that is released is no sign of life: it may be the one
             // that was pressed before the screens went dark.
             let is_end = matches!(happening, Happening::Release(_) | Happening::Lift);
@@ -540,6 +596,9 @@ impl App {
         for request in self.requests.take() {
             match (request, &mut self.input) {
                 (Request::NextLayout, Some(input)) => input.next_layout(),
+                (Request::Power(action), _) if self.view.power.contains(&action) => {
+                    self.daemon.send(&FromGreeter::Power(action))?;
+                }
                 (request, _) => self.login.request(request),
             }
         }
@@ -577,6 +636,7 @@ impl App {
                     match &message {
                         ToGreeter::Autologin { splash: true, .. } => self.quiet_until = Some(Instant::now() + QUIET),
                         ToGreeter::Failed { reason, log } => log!("{reason} ({} lines of its log)", log.len()),
+                        ToGreeter::Notice(notice) => self.notices.insert(0, notice.clone()),
                         _ => {}
                     }
                     self.login.daemon(message);

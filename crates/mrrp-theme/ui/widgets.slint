@@ -1,0 +1,336 @@
+// What every login screen needs, ready to be put anywhere (docs/DESIGN.md,
+// "A theme from ready-made parts"). All of it goes by `Style`.
+
+import { Mrrp, Phase, PowerAction } from "@mrrp";
+
+export global Style {
+    in-out property <color> accent: #89b4fa;
+    in-out property <color> ink: #cdd6f4;
+    in-out property <color> base: #1e1e2e;
+    // For what went wrong.
+    in-out property <color> alarm: #f38ba8;
+    // Of fields and buttons. They are never rounder than half their height.
+    in-out property <length> radius: 24px;
+}
+
+// Something to press, with the pointer or with Enter and Space.
+export component Action inherits Rectangle {
+    in property <string> text;
+    in property <color> ink: Style.ink;
+    in property <bool> chosen;
+    callback clicked;
+
+    width: label.preferred-width + 28px;
+    height: 40px;
+    border-radius: min(Style.radius, self.height / 2);
+    border-width: scope.has-focus ? 2px : 1px;
+    border-color: scope.has-focus ? Style.accent : root.ink.with-alpha(root.chosen ? 30% : 0%);
+    background: root.ink.with-alpha(touch.pressed ? 20% : touch.has-hover ? 12% : root.chosen ? 10% : 0%);
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    label := Text {
+        text: root.text;
+        color: root.ink.with-alpha(root.chosen || touch.has-hover || scope.has-focus ? 100% : 75%);
+        font-size: 14px;
+    }
+    scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// The time, and the date below it.
+export component Clock inherits VerticalLayout {
+    in property <length> size: 96px;
+    in property <color> ink: Style.ink;
+
+    alignment: start;
+    Text {
+        text: Mrrp.time;
+        color: root.ink;
+        font-size: root.size;
+        font-weight: 300;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: Mrrp.date;
+        color: root.ink.with-alpha(75%);
+        font-size: max(14px, root.size * 18%);
+        horizontal-alignment: center;
+    }
+}
+
+// Where the answer to PAM's question is typed. The arrow keys go to another
+// user, and Escape goes back.
+export component PasswordField inherits Rectangle {
+    out property <bool> has-focus: field.has-focus;
+    // Whether anything is asked at all.
+    out property <bool> asks: Mrrp.phase == Phase.prompt || Mrrp.phase == Phase.failed || Mrrp.phase == Phase.busy;
+
+    forward-focus: field;
+    height: 48px;
+    border-radius: min(Style.radius, self.height / 2);
+    background: #00000050;
+    border-width: field.has-focus ? 2px : 1px;
+    border-color: Mrrp.phase == Phase.failed ? Style.alarm : field.has-focus ? Style.accent : Style.ink.with-alpha(25%);
+    animate border-color { duration: 120ms; }
+    visible: root.asks;
+
+    // The field loses the keyboard when it disappears.
+    changed asks => {
+        if self.asks {
+            field.focus();
+        }
+    }
+
+    field := TextInput {
+        x: 22px;
+        width: parent.width - 44px - (layout.visible ? layout.width : 0px);
+        height: 100%;
+        vertical-alignment: center;
+        single-line: true;
+        color: Style.ink;
+        selection-background-color: Style.accent.with-alpha(40%);
+        selection-foreground-color: Style.ink;
+        font-size: 16px;
+        input-type: Mrrp.prompt-secret ? InputType.password : InputType.text;
+        accessible-label: Mrrp.prompt;
+        accepted => {
+            Mrrp.submit(self.text);
+            self.text = "";
+        }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if self.text == "" {
+                    Mrrp.cancel();
+                }
+                self.text = "";
+                return accept;
+            }
+            if event.text == Key.DownArrow && Mrrp.user + 1 < Mrrp.users.length {
+                Mrrp.select-user(Mrrp.user + 1);
+                return accept;
+            }
+            if event.text == Key.UpArrow && Mrrp.user > 0 {
+                Mrrp.select-user(Mrrp.user - 1);
+                return accept;
+            }
+            reject
+        }
+    }
+    if field.text == "": Text {
+        x: 22px;
+        width: field.width;
+        text: Mrrp.phase == Phase.busy ? "…" : Mrrp.prompt;
+        color: Style.ink.with-alpha(50%);
+        font-size: 16px;
+        overflow: elide;
+    }
+    // Next to the password: a wrong layout is the most common reason for one
+    // that is refused.
+    layout := Action {
+        x: parent.width - self.width - 6px;
+        height: parent.height - 12px;
+        visible: Mrrp.layouts.length > 1;
+        text: Mrrp.layouts.length > 1 ? Mrrp.layouts[Mrrp.layout].label : "";
+        clicked => {
+            Mrrp.next-layout();
+            field.focus();
+        }
+    }
+}
+
+// The user's picture, or the first letter of their name.
+export component Avatar inherits Rectangle {
+    in property <length> size: 84px;
+
+    width: root.size;
+    height: root.size;
+    border-radius: root.size / 2;
+    background: Style.accent;
+    clip: true;
+    visible: Mrrp.users.length > 0;
+
+    if Mrrp.users.length > 0 && !Mrrp.users[Mrrp.user].has-avatar: Text {
+        text: Mrrp.users[Mrrp.user].initial;
+        color: Style.base;
+        font-size: root.size * 43%;
+        font-weight: 600;
+    }
+    if Mrrp.users.length > 0 && Mrrp.users[Mrrp.user].has-avatar: Image {
+        width: 100%;
+        height: 100%;
+        source: Mrrp.users[Mrrp.user].avatar;
+        image-fit: cover;
+    }
+}
+
+// Who logs in, the password, and what became of it.
+export component LoginCard inherits Rectangle {
+    forward-focus: field;
+    width: 380px;
+    height: parts.preferred-height;
+    opacity: Mrrp.phase == Phase.starting ? 0.6 : 1;
+    animate opacity { duration: 150ms; }
+
+    parts := VerticalLayout {
+        alignment: start;
+        spacing: 14px;
+
+        if Mrrp.users.length > 0: HorizontalLayout {
+            alignment: center;
+            Avatar { }
+        }
+        if Mrrp.users.length > 0: Text {
+            text: Mrrp.users[Mrrp.user].label;
+            color: Style.ink;
+            font-size: 22px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        field := PasswordField { }
+        Text {
+            // So that nothing moves when there is something to say.
+            min-height: 20px;
+            text: Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock && field.asks ? "Caps Lock is on" : "";
+            color: Mrrp.phase == Phase.failed ? Style.alarm : Style.ink.with-alpha(85%);
+            font-size: 14px;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "Caps Lock is on";
+            visible: Mrrp.caps-lock && field.asks && Mrrp.message != "";
+            color: Style.ink.with-alpha(75%);
+            font-size: 14px;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// The session that starts. Pressed, it is the next one.
+export component SessionButton inherits Action {
+    callback changed();
+
+    visible: Mrrp.sessions.length > 0;
+    text: Mrrp.sessions.length > 0 ? Mrrp.sessions[Mrrp.session].label : "";
+    clicked => {
+        Mrrp.session = Math.mod(Mrrp.session + 1, Mrrp.sessions.length);
+        root.changed();
+    }
+}
+
+// After a session that has just failed: a way around the shell's settings,
+// which may be why. Otherwise it is not there.
+export component CleanButton inherits Action {
+    callback changed();
+
+    visible: Mrrp.can-start-clean;
+    text: Mrrp.clean ? "Without your shell's settings" : "Try without your shell's settings";
+    chosen: Mrrp.clean;
+    clicked => {
+        Mrrp.clean = !Mrrp.clean;
+        root.changed();
+    }
+}
+
+// Everybody, if there is more than one. As many as fit: the arrow keys reach
+// the others.
+export component UserButtons inherits Flickable {
+    // How much room there is.
+    in property <length> room: 10000px;
+    callback changed();
+
+    visible: Mrrp.users.length > 1;
+    width: self.visible ? min(people.preferred-width, root.room) : 0px;
+    height: 40px;
+    content-width: people.preferred-width;
+    people := HorizontalLayout {
+        spacing: 8px;
+        for user[index] in Mrrp.users: Action {
+            text: user.label + (user.logged-in ? " •" : "");
+            chosen: index == Mrrp.user;
+            clicked => {
+                Mrrp.select-user(index);
+                root.changed();
+            }
+        }
+    }
+}
+
+// One of the four. What cannot be undone has to be pressed twice.
+component PowerButton inherits Action {
+    in property <string> name;
+    in property <bool> is-final;
+    in property <PowerAction> action;
+    property <bool> is-sure;
+
+    text: root.is-sure ? root.name + " now?" : root.name;
+    chosen: root.is-sure;
+    ink: root.is-sure ? Style.alarm : Style.ink;
+    clicked => {
+        if root.is-sure || !root.is-final {
+            root.is-sure = false;
+            Mrrp.power(root.action);
+        } else {
+            root.is-sure = true;
+        }
+    }
+    Timer {
+        interval: 5s;
+        running: root.is-sure;
+        triggered => { root.is-sure = false; }
+    }
+}
+
+// What mrrp.toml offers of "power".
+export component PowerButtons inherits HorizontalLayout {
+    width: self.preferred-width;
+    spacing: 8px;
+    if Mrrp.can-suspend: PowerButton {
+        name: "Suspend";
+        action: PowerAction.suspend;
+    }
+    if Mrrp.can-hibernate: PowerButton {
+        name: "Hibernate";
+        action: PowerAction.hibernate;
+    }
+    if Mrrp.can-restart: PowerButton {
+        name: "Restart";
+        action: PowerAction.restart;
+        is-final: true;
+    }
+    if Mrrp.can-power-off: PowerButton {
+        name: "Shut down";
+        action: PowerAction.power-off;
+        is-final: true;
+    }
+}
+
+// What is wrong with the configuration or the theme, across the top. Not
+// there if nothing is.
+export component Notice inherits Rectangle {
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 36px;
+    visible: Mrrp.notice != "";
+    background: #f9e2af;
+    Text {
+        width: parent.width - 48px;
+        text: Mrrp.notice;
+        color: #1e1e2e;
+        font-size: 14px;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+}

@@ -1,34 +1,18 @@
 //! A monitor with the theme on it.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use mrrp_theme::{Request, Screen, Theme};
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{LogicalPosition, PhysicalSize, PlatformError};
+use mrrp_theme::{Monitor, Request, Screen, Theme, Windows};
+use slint::platform::software_renderer::MinimalSoftwareWindow;
+use slint::platform::{PointerEventButton, WindowEvent};
+use slint::{LogicalPosition, PlatformError};
 
 use crate::output::{Output, Refusal};
 use crate::pixels::{Picture, Rect};
 
 /// A frame that takes longer than this to get to the screen never will.
 const FLIP_LIMIT: Duration = Duration::from_secs(1);
-
-/// Gives each theme the window that has been prepared for it.
-#[derive(Clone, Default)]
-pub struct Windows {
-    next: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
-}
-
-impl Platform for Windows {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        match self.next.borrow_mut().take() {
-            Some(window) => Ok(window),
-            None => Err("a theme wants a second window".into()),
-        }
-    }
-}
 
 pub struct Display {
     /// Such as `eDP-1`.
@@ -71,18 +55,13 @@ impl Display {
         asks: &Rc<dyn Fn(Request)>,
     ) -> Result<Self, PlatformError> {
         let (width, height) = output.size();
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
-        window.set_size(PhysicalSize::new(width, height));
-        windows.next.replace(Some(window.clone()));
-        let screen = theme.show(false, asks)?;
-        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+        let screen = theme.show(windows, Monitor { width, height, scale }, false, asks)?;
         Ok(Self {
             name: name.to_owned(),
             built_in,
             output,
+            window: screen.window().clone(),
             screen,
-            window,
             picture: Picture::new(width as usize, height as usize),
             has_cursor: false,
             left: 0.0,

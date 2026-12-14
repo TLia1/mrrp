@@ -21,6 +21,7 @@ const UI_DEV_CREATE: c_ulong = 0x5501;
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 pub const ESC: u16 = 1;
+pub const BACKSPACE: u16 = 14;
 pub const TAB: u16 = 15;
 pub const E: u16 = 18;
 pub const ENTER: u16 = 28;

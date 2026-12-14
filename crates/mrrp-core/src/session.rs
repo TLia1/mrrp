@@ -18,6 +18,9 @@ pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/bin";
 /// Tells `mrrp-exec` which session to start. Gone before that begins.
 pub const VARIABLE: &str = "MRRP_SESSION";
 
+/// Tells it a command line instead.
+pub const COMMAND_VARIABLE: &str = "MRRP_COMMAND";
+
 /// The folders with `wayland-sessions` and `xsessions`. The first file with
 /// a given name wins, so an administrator's own comes before a package's.
 const DATA_FOLDERS: [&str; 2] = ["/usr/local/share", "/usr/share"];

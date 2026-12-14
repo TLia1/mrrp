@@ -1,0 +1,37 @@
+// A theme for Mrrp's login screen. To watch it change on every save:
+//
+//     mrrp theme preview FOLDER
+//
+// "@mrrp" has everything that a theme can know or ask for, and these are the
+// parts that come with it. You can replace any of them with your own.
+import { Clock, LoginCard, Notice, PowerButtons, SessionButton, Style } from "@mrrp-widgets";
+
+export component Greeter inherits Window {
+    // Every `in` property is an option: [theme_options] in mrrp.toml sets it.
+    in-out property <color> accent <=> Style.accent;
+    in property <image> wallpaper;
+    // Mrrp sets this one, for the monitor with the password field.
+    in property <bool> primary: true;
+
+    init => {
+        Style.accent = #89b4fa;
+        Style.base = #11111b;
+    }
+    background: Style.base;
+    default-font-family: "Inter";
+
+    Image { width: 100%; height: 100%; source: root.wallpaper; image-fit: cover; }
+    Clock { y: parent.height * 18%; width: 100%; }
+    if root.primary: LoginCard {
+        y: parent.height * 50%;
+        init => { self.focus(); }
+    }
+    if root.primary: SessionButton { x: 32px; y: parent.height - 72px; }
+    if root.primary: PowerButtons {
+        x: parent.width - self.preferred-width - 32px;
+        y: parent.height - 72px;
+        height: 40px;
+    }
+    // What whoever looks after this computer should know.
+    if root.primary: Notice { }
+}

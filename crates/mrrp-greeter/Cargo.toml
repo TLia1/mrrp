@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 drm.workspace = true
 input.workspace = true
+landlock.workspace = true
 libseat.workspace = true
 mrrp-core.workspace = true
 mrrp-sys.workspace = true

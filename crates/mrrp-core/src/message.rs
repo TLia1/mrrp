@@ -16,12 +16,12 @@ use serde::Deserialize;
 pub use serde::{Serialize, de::DeserializeOwned};
 pub use zeroize::Zeroizing;
 
-use crate::config::Environment;
+use crate::config::{Environment, PowerAction};
 use crate::session::SessionId;
 use crate::state::State;
 
 /// The first message on a socket carries it.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// The longest encoded message.
 pub const MAX_LEN: usize = 4096;
@@ -78,6 +78,13 @@ pub enum FromGreeter {
     /// After [`Self::FarewellShown`]: the session has drawn its first frame
     /// over the last one of the login screen.
     Covered,
+    /// Do this with the computer. `mrrp.toml` says whether it may.
+    Power(PowerAction),
+    /// End this login screen, and start one with the default theme.
+    DefaultTheme,
+    /// As [`Self::Begin`], from a login screen that Mrrp has not written. It
+    /// says what to start after the password, see [`Prompt::Program`].
+    BeginForeign { attempt: u32, user: String },
 }
 
 /// Daemon to greeter.
@@ -105,6 +112,11 @@ pub enum ToGreeter {
     /// Wants [`FromGreeter::Alive`]. A greeter that hangs also keeps the
     /// keys that switch VTs to itself, so it is not left alone with them.
     Ping,
+    /// Who has a session that this daemon has started. Nobody, until this
+    /// says otherwise.
+    LoggedIn(Vec<String>),
+    /// Why the login screen is not the one that was expected.
+    Notice(String),
 }
 
 /// Worker to greeter, on their own socket.
@@ -120,6 +132,47 @@ pub enum Prompt {
     Denied {
         retry_after_ms: u32,
     },
+    /// PAM is content, and after [`FromGreeter::BeginForeign`] nobody has said
+    /// yet what to start. Wants an [`Answer`] with a [`Program`] in it.
+    Program,
+}
+
+/// What a login screen starts that has its own idea of sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// For `sh`.
+    pub command: String,
+    /// Names and values that the session gets besides its usual ones.
+    pub variables: Vec<(String, String)>,
+}
+
+impl Program {
+    /// As an [`Answer`]. None if there is something in it that no command
+    /// and no variable can have.
+    pub fn to_text(&self) -> Option<String> {
+        let variables = self.variables.iter().map(|(name, value)| format!("{name}={value}"));
+        let text = std::iter::once(self.command.clone()).chain(variables).collect::<Vec<_>>().join("\0");
+        (Self::from_text(&text).as_ref() == Some(self)).then_some(text)
+    }
+
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut parts = text.split('\0');
+        let command = parts.next().filter(|command| !command.trim().is_empty())?.to_owned();
+        let is_name = |name: &str| {
+            !name.starts_with(|c: char| c.is_ascii_digit())
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let variable = |part: &str| {
+            let (name, value) = part.split_once('=').filter(|(name, _)| is_name(name))?;
+            Some((name.to_owned(), value.to_owned()))
+        };
+        Some(Self { command, variables: parts.map(variable).collect::<Option<_>>()? })
+    }
+
+    pub fn variable(&self, name: &str) -> Option<&str> {
+        self.variables.iter().rev().find(|(other, _)| other == name).map(|(_, value)| value.as_str())
+    }
 }
 
 /// Greeter to worker, after a [`Prompt`] that wants one.
@@ -163,16 +216,37 @@ pub enum GreeterKind {
     Graphical,
     /// `mrrpd text-greeter`, which needs no more than a console.
     Text,
+    /// `mrrp-greeter`, with the theme that is built in.
+    DefaultTheme,
+    /// The program in `greeter.command`, by way of `mrrp-greetd`.
+    Foreign,
+}
+
+impl GreeterKind {
+    /// Whether it is `mrrp-greeter`: that draws on the bare screen, and can
+    /// tell when a session does.
+    pub fn is_ours_to_see(self) -> bool {
+        matches!(self, Self::Graphical | Self::DefaultTheme)
+    }
 }
 
 /// Who wants in, and what the configuration says about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Login {
     pub user: String,
-    /// None: the first one that is installed.
-    pub session: Option<SessionId>,
+    pub session: Wanted,
     pub environment: Environment,
     pub allow_root: bool,
+}
+
+/// What starts after a login.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Wanted {
+    /// The first one that is installed.
+    Any,
+    This(SessionId),
+    /// The login screen says so later, see [`Prompt::Program`].
+    Program,
 }
 
 /// Worker to daemon.
@@ -182,8 +256,8 @@ pub enum FromWorker {
     /// the daemon knows about the delay when the greeter tries again.
     Denied { retry_after_ms: u32 },
     /// This user may log in. Modules may have changed the name, and the
-    /// session is the one that will be started.
-    Accepted { user: String, session: SessionId, running: Option<Running> },
+    /// session is the one that will be started: none if it is a [`Program`].
+    Accepted { user: String, session: Option<SessionId>, running: Option<Running> },
     /// logind knows the session, and its VT is ready to come to the front.
     SessionOpen,
     /// The session could not be opened. The worker ends by itself.
@@ -275,7 +349,25 @@ mod tests {
         there_and_back(&ToWorker::Start { version: VERSION, job: Job::Greeter { vt: 1, kind: GreeterKind::Text } });
         there_and_back(&FromWorker::Ended { how: "exit status 0".into() });
         let running = Some(Running { id: "c2".into(), vt: 3 });
-        there_and_back(&FromWorker::Accepted { user: "älice".into(), session: session("mango"), running });
+        there_and_back(&FromWorker::Accepted { user: "älice".into(), session: Some(session("mango")), running });
+    }
+
+    #[test]
+    fn a_program_is_a_command_and_variables() {
+        let variable = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let variables = vec![variable("A_1", "x=y z"), variable("B", "")];
+        let program = Program { command: "sway --debug".into(), variables };
+        let text = program.to_text().unwrap();
+        assert_eq!(text, "sway --debug\0A_1=x=y z\0B=");
+        assert_eq!(Program::from_text(&text), Some(program.clone()));
+        assert_eq!((program.variable("A_1"), program.variable("C")), (Some("x=y z"), None));
+        for wrong in ["", " ", "\0A=b", "sway\0", "sway\0A", "sway\0=b", "sway\x001A=b", "sway\0A B=c"] {
+            assert_eq!(Program::from_text(wrong), None, "{wrong:?}");
+        }
+        for (command, name) in [("a\0b", "A"), ("a", "A=b"), ("a", "A\0B")] {
+            let program = Program { command: command.into(), variables: vec![variable(name, "x")] };
+            assert_eq!(program.to_text(), None, "{program:?}");
+        }
     }
 
     #[test]

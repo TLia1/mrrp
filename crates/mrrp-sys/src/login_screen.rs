@@ -34,7 +34,7 @@ pub fn offer(config: &Config, remembered: State) -> Offer {
     let people = people
         .into_iter()
         .filter(|user| config.users.includes(&user.name, user.uid, &user.shell))
-        .map(|user| Person { name: user.name, full_name: user.full_name })
+        .map(|user| Person { name: user.name, full_name: user.full_name, home: user.home })
         .collect();
     let (installed, broken) = session::installed(&Locale::system());
     for (file, why) in broken {

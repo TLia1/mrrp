@@ -122,7 +122,7 @@ flowchart LR
     greeter --> theme
     theme --> core
     preview --> theme
-    cli --> core
+    cli --> theme
 
     style daemon stroke-width:3px
 ```
@@ -140,7 +140,7 @@ Arrows point from a part to what it uses. The greeter and the previewer share th
 | `mrrp-greetd` | `mrrp` | While a foreign greeter runs | Translates greetd's protocol into Mrrp's | |
 | `mrrp-dbus` | `mrrp-dbus` | Seconds, on demand | Answers `org.freedesktop.DisplayManager` for desktops that use it | |
 
-The daemon and the worker are one executable of about 780 kB: the daemon starts `/proc/self/exe worker`. They share their code pages, and a running daemon keeps starting matching workers after the package was upgraded.
+The daemon and the worker are one executable of about 830 kB: the daemon starts `/proc/self/exe worker`. They share their code pages, and a running daemon keeps starting matching workers after the package was upgraded.
 
 There is one worker per session for three reasons:
 
@@ -161,8 +161,10 @@ pub enum FromGreeter {
     Cancel,                                      // the daemon kills that worker
     FarewellShown,                               // the last frame is on screen
     Covered,                                     // the session has drawn its first frame
-    Power(PowerAction),
+    Power(PowerAction),                          // mrrp.toml says whether it may
+    DefaultTheme,                                // Ctrl+Alt+Backspace
     Alive,                                       // the answer to Ping
+    BeginForeign { attempt: u32, user: String }, // from another greeter, see below
 }
 
 /// Daemon to greeter.
@@ -173,6 +175,8 @@ pub enum ToGreeter {
     Starting { session: String, vt: u32 },       // accepted: play the farewell, then watch that VT
     Failed { reason: String, log: Vec<String> }, // the session died: say why
     Autologin { user: String, splash: bool },    // nobody has to type anything; Cancel stops it
+    LoggedIn(Vec<String>),                       // who has a running session
+    Notice(String),                              // why this is not the expected login screen
     Ping,                                        // every 5 s while a login screen is shown
     Exit,
 }
@@ -185,14 +189,15 @@ pub enum Prompt {
     Info(String),
     Error(String),
     Denied { retry_after_ms: u32 },
+    Program,                                     // accepted: what shall it be? Only after BeginForeign
 }
 ```
 
 The greeter numbers its attempts. A `Conversation` may still be on its way when the user has already gone back to the name, and the number tells it apart from the next one.
 
-These are all the messages of 1.0. Each variant is added by the milestone that first uses it: `Power` does not exist yet.
+These are all the messages of 1.0.
 
-A session is named by its id, never by a command. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
+A session is named by its id, never by a command. [Other greeters](#other-greeter-programs) are the exception, and the daemon refuses `BeginForeign` from any other. A greeter that has been taken over can then start only what is installed in `/usr/share/wayland-sessions` and `/usr/share/xsessions`.
 
 ### The seat is a state machine
 
@@ -253,22 +258,24 @@ mrrp/
 │   ├── mrrp-theme/         # Slint loader, @mrrp interface, options, image scaling
 │   ├── mrrp-greeter/       # KMS output, input, sandbox
 │   ├── mrrp-preview/       # a theme in a desktop window, screenshots
-│   ├── mrrp-cli/           # the `mrrp` command
+│   ├── mrrp-cli/           # the `mrrp` command, and the template for new themes
 │   ├── mrrp-greetd/        # bridge for foreign greeters
 │   └── mrrp-dbus/          # org.freedesktop.DisplayManager front end
-├── themes/                 # bundled themes
+├── themes/                 # bundled themes: default, side-panel, penumbra
 ├── packaging/              # unit, PAM files, sysusers, tmpfiles, PKGBUILD
 ├── fuzz/                   # fuzz targets, a workspace of its own
-├── xtask/                  # cargo xtask vm | test | lint | deps, later memory | golden | dist
-├── tests/vm/
-│   ├── init/               # the VM's first process
-│   ├── etc/                # the VM's /etc skeleton
-│   └── scenarios/          # what cargo xtask test runs in the VM
+├── xtask/                  # cargo xtask vm | test | lint | deps | golden, later memory | dist
+├── tests/
+│   ├── golden/             # pictures of the bundled themes
+│   └── vm/
+│       ├── init/           # the VM's first process
+│       ├── etc/            # the VM's /etc skeleton
+│       └── scenarios/      # what cargo xtask test runs in the VM
 ├── .github/workflows/      # CI
 └── docs/
 ```
 
-`themes/` and `packaging/` do not exist until something goes into them, and a crate gets its dependencies in the milestone that first uses them. These are the ones planned:
+A crate gets its dependencies in the milestone that first uses them. These are the ones planned:
 
 | Crate | Main dependencies |
 | --- | --- |
@@ -277,15 +284,18 @@ mrrp/
 | `mrrpd` | `mrrp-core`, `mrrp-sys`, nothing else |
 | `mrrp-theme` | `slint`, `slint-interpreter`, `image` |
 | `mrrp-greeter` | `mrrp-theme`, `drm`, `input`, `xkbcommon`, `libseat`, `udev`, `xcursor`, `landlock` |
-| `mrrp-preview` | `mrrp-theme`, `slint` with its winit backend |
-| `mrrp-cli` | `mrrp-core`, `clap` |
-| `mrrp-greetd`, `mrrp-dbus` | `greetd_ipc`; `zbus` |
+| `mrrp-preview` | `mrrp-theme`, `winit`, `softbuffer`, `clap` |
+| `mrrp-cli` | `mrrp-core`, `mrrp-theme`, `clap` |
+| `mrrp-greetd` | `mrrp-core`, `mrrp-sys`, `greetd_ipc`, `serde_json` |
+| `mrrp-dbus` | `zbus` |
+
+The previewer does not use Slint's own winit backend: that would bring another renderer and the desktop's scale. It draws with the greeter's code and only puts the result in a window.
 
 Build rules that matter from day one:
 
 - `mrrp-core` has `#![forbid(unsafe_code)]`. In `mrrp-sys`, every `unsafe` block carries a `// SAFETY:` comment, enforced by Clippy's `undocumented_unsafe_blocks`, and `unsafe_op_in_unsafe_fn` is denied everywhere. The greeter has a single one, in `seat.rs`, because libseat hands out descriptors as plain numbers. `cargo xtask lint`, which CI runs, turns every warning into an error.
 - `cargo xtask deps`, a part of `lint`, reads `cargo tree` for `mrrpd` and fails when a crate outside the short allow-list in `xtask/src/deps.rs` appears.
-- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. `mrrpd` comes out at about 790 kB, the greeter at 14.4 MB, fonts and theme included.
+- Release profile: `panic = "abort"`, `lto = true`, `opt-level = "s"`, `codegen-units = 1`. `mrrpd` comes out at about 830 kB, the greeter at 14.7 MB, font and default theme included.
 - The fuzz targets need a nightly compiler to run, but `cargo xtask lint` checks with the stable one that they still build.
 - Slint is pinned to an exact version (`=1.19.1`). Themes depend on its behaviour, so upgrading it is a deliberate change with new golden images.
 - File descriptors are always `OwnedFd` or `BorrowedFd`. One stray `close(4)` in the prototype closed the worker's own signal descriptor and hung every VT switch.
@@ -670,7 +680,7 @@ pub fn switch_to(console: &Vt, target: u32, limit: Duration) -> Result<(), Switc
 | User switch: key press to login screen | The desktop's last frame | 155 to 177 ms |
 | Back to the running session | Login screen | 47 ms |
 
-M4 was measured over 300 logins in three runs of `hundred-logins` *(VM)*. None had a gap. From Enter to Mango's first frame it took 369 to 682 ms, in each run half of them within 422 to 435 ms. At each logout, the screen was black for 59 to 156 ms, half of them within 82 ms.
+M4 was measured over 300 logins in three runs of `hundred-logins` *(VM)*. None had a gap. From Enter to Mango's first frame it took 369 to 682 ms, in each run half of them within 422 to 435 ms. At each logout, the screen was black for 59 to 156 ms, half of them within 82 ms. With themes and the sandbox (M5, one run), there was still no gap, half of the logins took up to 462 ms, and half of the logouts up to 88 ms.
 
 In the same VM, SDDM with `DisplayServer=x11-user` showed nothing for 13 ms and then the text console for 400 ms at each login. With `x11` it had no gap either.
 
@@ -883,7 +893,7 @@ themes/side-panel/
 ├── theme.slint
 ├── wallpaper.png
 ├── fonts/Inter-Light.ttf
-└── preview.png             # shown by `mrrp theme list`
+└── preview.png             # for a gallery; Mrrp does not read it
 ```
 
 ```toml
@@ -935,9 +945,10 @@ export global Mrrp {
     in property <string> notice;               // what is wrong with the configuration
     in property <bool> caps-lock;
     in property <string> time;
+    in property <[string]> time-characters;
     in property <string> date;
     in property <string> hostname;
-    in property <bool> can-suspend: true;
+    in property <bool> can-suspend: true;      // also -hibernate, -restart, -power-off
 
     in property <bool> can-start-clean;        // a session has just failed, so offer:
     in-out property <bool> clean;              // without what the user's shell sets
@@ -950,7 +961,8 @@ export global Mrrp {
 }
 ```
 
-- Until M5, `avatar`, `has-avatar`, `logged-in`, `can-suspend` and `power` are missing. They come with the themes that use them.
+- `time-characters` is `time` in pieces, since Slint cannot take a string apart. A clock that puts each digit in a box of the same width does not move when the minute changes.
+- `can-suspend` and its three sisters are true if the kernel can do it and `greeter.power` in `mrrp.toml` offers it. The daemon checks the second again, and runs `systemctl`.
 - `prompt` and `phase` are enough for passwords, one-time codes and password changes. A theme that shows `prompt` supports them all.
 - `starting` is the cue for a farewell animation. Mrrp waits for it to end, for at most 400 ms.
 - Properties may be added within a version. Removing or changing one makes a new version, and Mrrp keeps the old one for themes that ask for it.
@@ -1111,7 +1123,7 @@ A theme's options are simply the `in` and `in-out` properties of its `Greeter` c
 
 1. Mrrp writes a root file of two lines: it exports `Greeter` from the theme's entry file and `Mrrp` from `@mrrp`. Re-exporting matters: a wrapper component that inherits from the theme would hide its options.
 2. It compiles that with `slint_interpreter::Compiler`, with `@mrrp` and `@mrrp-widgets` served from memory and the edition set to the theme's.
-3. Compiling takes about 6 ms. The result is shared: each monitor gets its own instance of it, created in well under 1 ms.
+3. The result is shared: each monitor gets its own instance of it, created in well under 1 ms. In the VM, reading and compiling a theme takes 21 to 78 ms, the most right after the boot, while the fonts are searched in another thread.
 4. Globals belong to an instance, so Mrrp sets every change of state on each one.
 
 ### What the CPU renderer cannot do
@@ -1123,15 +1135,27 @@ A theme's options are simply the `in` and `in-out` properties of its `Greeter` c
 | Enlarge or shrink an image smoothly | Jagged | SVG for icons; let `[images]` prepare photos |
 | Shadows, rounded clipping, linear and radial gradients, paths | Drawn | |
 
-`mrrp check` looks for these names in a theme that asks for the CPU renderer, since Slint itself says nothing.
+`mrrp check` looks for these names in every theme, since Slint itself says nothing. There is no GPU renderer yet: none of the bundled themes needs one, so step 10 of M5 was left out. A theme with `renderer = "gpu"` is drawn by the CPU, and `mrrp check` warns about it.
 
 ### Other greeter programs
 
 With `greeter.command`, Mrrp runs any program that speaks greetd's protocol. `mrrp-greetd` sits in between: it owns the socket in `GREETD_SOCK` and speaks Mrrp's messages on the other side, so the daemon never reads JSON.
 
-- These greeters expect to exit after `start_session`, before the new session starts, which would leave a gap. The bridge withholds its answer until the session has drawn. To the greeter that is only a slow reply, and its last frame stays on screen. This idea has not been tried.
+- These greeters expect to exit after `start_session`, before the new session starts, which would leave a gap. The bridge withholds its answer until the session has taken over. To the greeter that is only a slow reply, and its last frame stays on screen.
 - A greeter in a terminal, such as tuigreet, gets a VT left in text mode.
-- Quickshell has a `Greetd` service (version 0.3.2 on your laptop includes it). Penumbra's own shell could therefore draw the login screen, with a small compositor such as cage under it. It would use more memory while it is shown, and none afterwards.
+- Quickshell has a `Greetd` service (version 0.3.2 on your laptop includes it). Penumbra's own shell could therefore draw the login screen, with a small compositor under it. It would use more memory while it is shown, and none afterwards.
+
+| Greeter | Tried *(VM)* |
+| --- | --- |
+| tuigreet 0.10.2 | A wrong password, the right one, the session, and the next login screen after it |
+| A small Quickshell 0.3.2 greeter in Mango | The same. From the greeter's compositor to the desktop's there was a picture at every moment |
+| ReGreet | Not tried: it is not installed here |
+
+The `greeter-command` scenario has a small greeter of its own, so it needs none of these.
+
+- The bridge answers the daemon's pings itself. A foreign greeter that crashes is replaced by the default theme, but one that hangs is not noticed. Ctrl+Alt+F3 is the way out, unless its compositor hangs too.
+- It knows nothing of the notices, the Ctrl+Alt+Backspace or the sandbox of Mrrp's own greeter.
+- Only Wayland sessions can be started, as everywhere until M8: a command with `XDG_SESSION_TYPE=x11` is refused with a message.
 
 The price of this level is security: such a greeter sends a command line instead of a session id, and Mrrp has to run it. That is why it is allowed only when `greeter.command` is set.
 
@@ -1149,27 +1173,37 @@ The price of this level is security: such a greeter sends a command line instead
 | `sddm.powerOff()`, `reboot()`, `suspend()` | `Mrrp.power(PowerAction.power-off)` and so on |
 | `primaryScreen` | `primary` |
 | `NumberAnimation` with `Easing.OutCubic` | `animate opacity { duration: 840ms; easing: cubic-bezier(0.22, 0.61, 0.36, 1); }` |
-| `Math.min(width / 1280, height / 800)` for sizes | The same arithmetic, in a `property <float>` |
-| `font.features: { "tnum": 1 }` | No equivalent in Slint 1.19: give each digit of the clock a box of the same width |
+| `Math.min(width / 1280, height / 800)` for sizes | The same arithmetic, in a `property <length>` |
+| `font.pixelSize: 12 * u` | `font-size: round(12 * u / 1px) * 1px`: Qt rounds sizes of letters to whole pixels |
+| `font.features: { "tnum": 1 }` | No equivalent in Slint 1.19: give each of `Mrrp.time-characters` a box of the same width |
+| `Dialog`, `ComboBox` and other popups | Ordinary elements on top of the others. The greeter has one window per monitor, and a `PopupWindow` has no other to open |
 
-Everything else your Penumbra theme does has a direct equivalent: the cover wallpaper with a gradient, the large clock, the avatar disc, the layout switcher in the password field, the Caps Lock line, the session list, the power buttons with their confirmation, and the 840 ms fade.
+`themes/penumbra` is the port of your Penumbra theme. Both were drawn with the same time, user and sessions at 1280 × 800, 1920 × 1080 and 2560 × 1440, and at the first size also after a wrong password, with Caps Lock, while signing in, and with the list and the dialog open. Compared pixel by pixel:
+
+- Everything is in its place, to one pixel. Text has slightly different edges, because Qt and Slint draw glyphs differently.
+- The clock's digits stand where Qt puts them, but a 1 has no foot: that shape is part of the font's `tnum`.
+- The avatar disc stays at 76 pixels on every screen, as in the original, where Qt lays it out before it knows how large the screen is.
+
+Two things behave differently on purpose. Pressing the name goes to the next user, and whoever is not in the list types their name after "Other…", since Mrrp offers users as a list. In the confirmation, "Cancel" has the keyboard.
 
 ### Failure and fallback
 
 - The theme is missing, does not compile or has no `Greeter`: the built-in default theme, with the first error in a banner.
-- The theme crashes or hangs the greeter, or shows no frame within 10 s: the daemon starts the greeter again with the default theme.
-- An option has the wrong type: its default, and a line in the journal.
-- An image cannot be read: the theme's background colour shows instead.
+- The theme crashes the greeter, hangs it or shows nothing: the daemon starts the greeter again with the default theme, at once or after about 15 s. It stays until the next `systemctl reload mrrp`, and a banner says why.
+- An option has the wrong type, or names an image that cannot be read: its default from `theme.toml` or the `.slint` file, a banner and a line in the journal.
+- That image cannot be read either: the theme's background colour shows instead.
+- There are no fonts: one is part of the greeter, and every theme falls back to it.
 
 Ctrl+Alt+Backspace starts the default theme at any time. The greeter handles it before the theme sees the key, so even a theme that swallows everything cannot lock you out.
 
 ### Previewing
 
-`mrrp theme preview side-panel` opens the theme in a window, with the same renderer and theme code as the greeter, and reloads it on every save.
+`mrrp theme preview side-panel` opens the theme in a window, with the same renderer and theme code as the greeter, and reloads it on every save. Instead of a name it also takes a folder, such as the one that `mrrp theme new ./mine` has written. The password is anything but "wrong".
 
-- Made-up users, sessions and prompts come from a TOML file. Keys switch between phases, so a failed login or an expired password can be styled without causing one.
+- Made-up users, sessions and prompts come from a TOML file (`--data`, with `crates/mrrp-preview/made-up.toml` as the example). Keys switch between phases, so a failed login or an expired password can be styled without causing one.
+- Problems are printed in the terminal, and while the theme is broken, the window shows what the login screen would: the default theme and a banner.
 - Presets cover 1366 × 768, 1920 × 1080 and 3840 × 2160, one or two monitors, and scales from 1 to 2.
-- `--screenshot out.png` writes one frame without opening a window, for golden images and the theme gallery.
+- `--screenshot out.png` writes one frame without opening a window, after all animations have ended. `cargo xtask golden` compares such pictures with those in `tests/golden`, drawn with the built-in font so that they are the same on every computer.
 
 ## Input and the event loop
 
@@ -1287,12 +1321,14 @@ A theme does see the password while it is typed, as any login screen must. It ca
 
 The greeter opens what it needs, then gives up the rest, before it loads the theme:
 
-- **landlock** allows reading the theme, fonts, keyboard tables, cursors, libinput's quirks, `/run/udev` and `/sys`, and writing only to `/var/cache/mrrp`. TCP is forbidden. In the prototype, `/etc/passwd`, `/home`, a TCP connection and starting a program were all refused.
+- **landlock** allows reading the theme, `/usr/lib` and `/usr/share`, the settings for fonts, keyboards and libinput in `/etc`, `/run/udev` and `/sys`, and writing only to `/var/cache/mrrp`. TCP is forbidden, and so are abstract sockets and signals to other programs. A unit test tries to read `/etc/passwd` and a home folder, to write, to connect and to start a program, and all of it is refused.
 - **`no_new_privs`** makes setuid programs harmless.
 - **seccomp** (M8) adds a list of allowed system calls: no `execve`, no new sockets, no `ptrace`.
 - Files outside the theme, such as avatars or a wallpaper named in `[theme_options]`, are opened before the sandbox closes and decoded after it.
 
-Landlock rules did not match files on the VM's shared folder (9p), so the tests copy themes to `/run` first.
+A kernel without some of this gives as much as it can, and the greeter logs what is missing. The sandbox closes after the seat is open, because libseat needs its socket, and before the first file of the theme is read.
+
+Landlock rules did not match files on the VM's shared folder (9p), so the VM copies themes to its own `/etc/mrrp/themes` first.
 
 ### Why the service itself is not sandboxed
 
@@ -1324,7 +1360,8 @@ The rule is that there is always a way to log in. Each layer has a simpler one b
 | `mrrp.toml` missing or broken | Built-in defaults, and a banner with the line number |
 | Theme broken or missing | The default theme and a banner |
 | GPU renderer does not start | CPU renderer |
-| Greeter crashes, hangs, or draws nothing for 10 s | Started again with the default theme. The daemon pings it every 5 s, because a greeter that hangs would also block Ctrl+Alt+F-keys |
+| Greeter crashes, hangs, or draws nothing | Started again with the default theme. The daemon pings it every 5 s and waits 10 s for an answer, because a greeter that hangs would also block Ctrl+Alt+F-keys |
+| A foreign greeter ends by itself | The default theme, with a banner that says so |
 | The default theme fails too, or there is no usable display | Mrrp's text greeter on VT 1, until the next `systemctl reload mrrp` |
 | No keyboard | The login screen waits; one that is plugged in works at once |
 | PAM file missing | The login screen says which file, and `mrrp doctor` explains |
@@ -1334,7 +1371,7 @@ The rule is that there is always a way to log in. Each layer has a simpler one b
 | `mrrpd` cannot start at all | After five attempts in 30 s, systemd starts a text login on tty1 |
 | Everything looks fine but the theme is unusable | Ctrl+Alt+Backspace |
 
-Until M5 there is only the default theme. The greeter gets one more chance after a crash and none after a hang, then the text greeter takes over *(VM)*: 14.8 s after the greeter stopped answering, in the scenario.
+Each step down takes as long as it takes to notice *(VM)*. A greeter that crashes is replaced at once, one that hangs after 14.6 to 15.1 s. So a theme that hangs costs 15 s, and if the default theme hangs as well, the text greeter is there after 30. Each step lasts until the next `systemctl reload mrrp`, so a theme that fails does not cost 15 s at every logout. After Ctrl+Alt+Backspace, the next login screen has the theme from `mrrp.toml` again.
 
 Three more rows were tested *(VM)*, with the unit file shown under [Packaging](#packaging):
 
@@ -1382,8 +1419,8 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 | --- | --- |
 | `mrrp check [FILE]` | Parses the configuration and the theme with the real code and prints every problem |
 | `mrrp doctor` | Checks PAM files, KMS, fonts, keyboard tables, the unit, the systemd version, whether text logins on other VTs are enabled, and whether another display manager is |
-| `mrrp theme list`, `apply NAME`, `options [NAME]` | Lists themes, changes the `theme` line in `mrrp.toml` and nothing else in it, shows a theme's options |
-| `mrrp theme new NAME`, `preview NAME` | Starts a theme from a template, opens it in a window |
+| `mrrp theme list`, `apply NAME`, `options [NAME]` | Lists themes, changes the `theme` line in `mrrp.toml` and nothing else in it, shows a theme's options. `apply` refuses a theme that is broken |
+| `mrrp theme new NAME`, `preview NAME` | Starts a theme from a template in `/etc/mrrp/themes`, opens it in a window. Both also take a folder: `./mine` |
 | `mrrp status` | Sessions, VTs, and the memory each Mrrp process uses |
 | `mrrp switch [SESSION]` | Shows the login screen, or goes to a running session |
 | `mrrp log` | The last login as a timeline |
@@ -1394,7 +1431,7 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 
 | Command | From | What it does |
 | --- | --- | --- |
-| `cargo xtask vm [--shell] [--window] [--gpu]` | M0 | Boots your own system with the freshly built Mrrp in QEMU |
+| `cargo xtask vm [--shell] [--window] [--gpu] [--theme NAME]` | M0 | Boots your own system with the freshly built Mrrp in QEMU |
 | `cargo xtask test [SCENARIO…]` | M0 | Runs the scenarios in that VM, one boot each |
 | `cargo xtask lint` | M0 | Checks the formatting, runs Clippy with warnings denied, then `deps` |
 | `cargo xtask deps` | M0 | Checks `mrrpd`'s dependencies against the allow-list |
@@ -1404,11 +1441,11 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 
 - `vm` opens the VM's screen in a window. `--shell` puts a root shell in the terminal instead, and with `--window` you get both. `exit` ends the VM, and Ctrl+A X does when it hangs.
 - `--gpu` gives the VM a graphics card with OpenGL, drawn by the host's GPU.
-- `vm --theme NAME` follows with the themes in M5.
+- `vm --theme NAME` shows one of the folders in `themes/`. All of them are in the VM's `/etc/mrrp/themes`.
 
 ### The test VM
 
-The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and most scenarios 5 to 25 s with the boot. `stall` takes 4 minutes, `hundred-logins` 3, and all of them together 11. `tests/vm/README.md` says how to log in and how to add a scenario.
+The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and most scenarios 5 to 25 s with the boot. `stall` takes 4 minutes, `hundred-logins` 3, and all of them together 13. `tests/vm/README.md` says how to log in and how to add a scenario.
 
 This is what `cargo xtask test lost-switch` starts, in `target/vm/test/lost-switch`:
 
@@ -1455,7 +1492,7 @@ The package is called `mrrp` and installs:
 | `/usr/share/mrrp/themes/` | Bundled themes |
 | `/usr/lib/systemd/system/mrrp.service` | The unit |
 | `/usr/lib/sysusers.d/mrrp.conf` | `u mrrp - "Mrrp login screen" /var/cache/mrrp` |
-| `/usr/lib/tmpfiles.d/mrrp.conf` | `d /var/cache/mrrp 0700 mrrp mrrp -` |
+| `/usr/lib/tmpfiles.d/mrrp.conf` | `d /var/cache/mrrp 0700 mrrp mrrp 30d`: prepared images that nobody has used for a month go |
 | `/etc/pam.d/` | `mrrp`, `mrrp-greeter`, `mrrp-autologin` |
 
 `mrrp-preview` is a separate package, because it needs a desktop's libraries. On Arch, the dependencies are `pam`, `systemd`, `seatd` (for libseat), `libinput`, `libxkbcommon` and `fontconfig`.
@@ -1546,8 +1583,12 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `vt-switches` | 50 switches away and back, half of them as fast as the kernel can. It is the same greeter, with the same number of open files, and it takes the password |
 | `hotplug` | Another card and its monitor come and go, then there is no monitor at all, then one again |
 | `suspend` | The VM sleeps, and the greeter notices and goes on. Only once per boot: QEMU's PC does not sleep a second time |
-| `hanging-greeter`, `crashing-greeter` | The text greeter takes over and lets the user in |
-| `broken-theme`, `frozen-theme`, `no-fonts` | A usable login screen within 10 s |
+| `hanging-greeter`, `crashing-greeter` | The default theme, then the text greeter takes over and lets the user in |
+| `themes` | The theme from `mrrp.toml` is shown in its sandbox, mistakes in its options are in the journal, Ctrl+Alt+Backspace brings the default theme for one login, and `mrrp theme apply` changes one name |
+| `broken-theme`, `no-fonts` | The login screen is there at once, with the default theme or the built-in font, and takes the password |
+| `frozen-theme` | A theme that hangs from the start or after a key press is replaced by the default one within 20 s |
+| `power` | The login screen's buttons do what `greeter.power` allows, and nothing else |
+| `greeter-command` | A greetd greeter logs in with a wrong and a right password, and the default theme replaces one that fails |
 | `no-picture` | A session that draws nothing for `start_timeout` is left, goes on, and is there again after the next login |
 | `plymouth`, `plymouth-autologin`, `plymouth-failure` | No gap between the splash and the login screen, the desktop, or the message that autologin has failed, and the splash is gone |
 | `plymouth-text`, `plymouth-hanging`, `plymouth-early` | The text greeter can be read, a splash that hangs keeps nobody out, and one that has not shown anything yet never does |
@@ -1760,6 +1801,11 @@ From one built-in look to the engine described in [Theme engine](#theme-engine).
 
 - fontconfig needs `/var/cache/fontconfig` on the sandbox's reading list, or every start searches all fonts again.
 - Options must be set before the first frame, and on every monitor's instance.
+- Slint wants its fonts before its platform, and one platform per process. In the other order, the error speaks of "another thread".
+- Slint's compiler removes a function that does nothing. The first theme written for `frozen-theme` did not freeze.
+- A font's own tricks need neighbours. Inter raises a colon between two digits, so a colon alone in a box has to be raised by the theme.
+- A second VT switch that is asked for while the kernel still draws the console of the first one is forgotten. `greeter-command` waits in between.
+- Not done: ReGreet was not tried, and there is no GPU renderer.
 
 ### M6 · Small and permanent
 
@@ -1917,6 +1963,7 @@ Statements about logind, the kernel's VT code, greetd, SDDM, GDM and Slint come 
 | `libseat` | 0.2.4 | `seccompiler` | 0.5.0 |
 | `udev` | 0.9.3 | `greetd_ipc` | 0.10.3 |
 | `xcursor` | 0.3.12 | `zbus` | 6.6.0 |
+| `winit` | 0.30.13 | `softbuffer` | 0.4.8 |
 | `rustix` | 1.1.6 | `proptest` | 1.12.0 |
 | `libc` | 0.2.191 | `image` | 0.25.10 |
 | `anyhow` | 1.0.105 | `clap` | 4.6.10 |

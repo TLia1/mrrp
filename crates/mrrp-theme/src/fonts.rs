@@ -20,7 +20,16 @@ impl Fonts {
     /// Finds the system's fonts and adds the built-in one, which is used
     /// last. This takes a while, and another thread can do it.
     pub fn find() -> Self {
-        let mut fonts = Collection::new(CollectionOptions { shared: true, system_fonts: true });
+        Self::collect(true)
+    }
+
+    /// Only the built-in one: with that, a theme looks the same everywhere.
+    pub fn built_in() -> Self {
+        Self::collect(false)
+    }
+
+    fn collect(system_fonts: bool) -> Self {
+        let mut fonts = Collection::new(CollectionOptions { shared: true, system_fonts });
         let own = fonts.register_fonts(Blob::new(Arc::new(BUILT_IN)), None);
         let own: Vec<_> = own.iter().map(|(family, _)| *family).collect();
         for family in [GenericFamily::SansSerif, GenericFamily::SystemUi, GenericFamily::UiSansSerif] {

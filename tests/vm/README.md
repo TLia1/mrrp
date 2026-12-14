@@ -20,6 +20,12 @@ Mrrp reads its options from `MRRP_OPTIONS`. For the text login screen, in a root
 systemctl set-environment MRRP_OPTIONS=--text && systemctl restart mrrp
 ```
 
+The folders in `themes/` are in the VM's `/etc/mrrp/themes`, and `cargo xtask vm --theme NAME` shows one of them. To change the theme in a root shell:
+
+```bash
+/share/bin/mrrp theme apply side-panel && systemctl restart mrrp
+```
+
 The system users that packages need are not in `etc/passwd`: `systemd-sysusers` adds them at each boot.
 
 The VM has only been tried on Arch, and `etc/pam.d` is Arch's. Another distribution needs its own PAM files at least.

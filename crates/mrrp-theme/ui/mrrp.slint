@@ -14,10 +14,23 @@ export enum Phase {
     failed,
 }
 
+export enum PowerAction {
+    suspend,
+    hibernate,
+    restart,
+    power-off,
+}
+
 export struct User {
     name: string,
     label: string,
+    // The first letter of the label, for those without a picture.
     initial: string,
+    // A square. `[images]` in theme.toml has its size, 96px without that.
+    avatar: image,
+    has-avatar: bool,
+    // They have a session that is running.
+    logged-in: bool,
 }
 
 export struct Session {
@@ -46,6 +59,7 @@ export global Mrrp {
     in property <string> notice;                // what is wrong with the configuration
     in property <bool> caps-lock;
     in property <string> time;
+    in property <[string]> time-characters;     // the same, one by one, for a clock of boxes
     in property <string> date;
     in property <string> hostname;
 
@@ -54,8 +68,15 @@ export global Mrrp {
     in property <bool> can-start-clean;
     in-out property <bool> clean;
 
+    // What this computer can do, and mrrp.toml offers.
+    in property <bool> can-suspend: true;
+    in property <bool> can-hibernate;
+    in property <bool> can-restart: true;
+    in property <bool> can-power-off: true;
+
     callback select-user(index: int);
     callback submit(answer: string);
     callback cancel();
     callback next-layout();
+    callback power(action: PowerAction);
 }

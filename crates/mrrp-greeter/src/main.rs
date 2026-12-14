@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 mod app;
+mod avatars;
 mod cards;
 mod cover;
 mod cursor;
@@ -17,6 +18,8 @@ mod layouts;
 mod login;
 mod output;
 mod pixels;
+mod power;
+mod sandbox;
 mod screens;
 mod seat;
 
@@ -25,13 +28,22 @@ use std::time::Instant;
 
 use mrrp_sys::log;
 
+/// The only argument: the theme from `mrrp.toml` has failed, or somebody
+/// wants another one.
+const DEFAULT_THEME: &str = "--default-theme";
+
 fn main() -> ExitCode {
     let started = Instant::now();
-    if let Some(argument) = std::env::args().nth(1) {
-        eprintln!("mrrp-greeter takes no arguments such as \"{argument}\": mrrpd starts it");
-        return ExitCode::FAILURE;
-    }
-    match app::run(started) {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let with_default_theme = match &arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => false,
+        [DEFAULT_THEME] => true,
+        _ => {
+            eprintln!("mrrp-greeter takes no arguments such as {arguments:?}: mrrpd starts it");
+            return ExitCode::FAILURE;
+        }
+    };
+    match app::run(started, with_default_theme) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             log!("{e}");

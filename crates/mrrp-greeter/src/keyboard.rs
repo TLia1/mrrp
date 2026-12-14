@@ -32,6 +32,8 @@ pub enum Effect {
     SwitchVt(i32),
     /// Super+Space.
     NextLayout,
+    /// Ctrl+Alt+Backspace.
+    DefaultTheme,
 }
 
 /// All keyboards together, as if they were one.
@@ -89,6 +91,12 @@ impl Keyboard {
         if (first..first + 12).contains(&symbol.raw()) {
             self.repeating = None;
             return Effect::SwitchVt((symbol.raw() - first) as i32 + 1);
+        }
+        // Once, and whatever the layout calls it: X11 used to end with it.
+        let is_backspace = symbol == Keysym::BackSpace || symbol == Keysym::Terminate_Server;
+        if is_backspace && self.is_active(xkb::MOD_NAME_CTRL) && self.is_active(xkb::MOD_NAME_ALT) {
+            self.repeating = None;
+            return Effect::DefaultTheme;
         }
         if symbol == Keysym::space && self.is_active(xkb::MOD_NAME_LOGO) {
             return Effect::NextLayout;

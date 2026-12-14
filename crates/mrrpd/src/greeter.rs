@@ -344,7 +344,8 @@ impl Greeter {
 
     fn daemon_message(&mut self, message: ToGreeter, descriptor: Option<OwnedFd>) -> io::Result<()> {
         match message {
-            ToGreeter::Hello { .. } | ToGreeter::Exit => {}
+            ToGreeter::Hello { .. } | ToGreeter::Exit | ToGreeter::LoggedIn(_) => {}
+            ToGreeter::Notice(text) => self.screen.line(&text)?,
             ToGreeter::Ping => self.daemon.send(&FromGreeter::Alive)?,
             ToGreeter::Conversation { attempt } => {
                 if let Some(descriptor) = descriptor
@@ -415,7 +416,8 @@ impl Greeter {
                 // The same user again: the daemon applies the delay.
                 self.begin()
             }
-            Ok(Received::Nothing) => Ok(()),
+            // Not for one that has said which session it wants.
+            Ok(Received::Nothing | Received::Message(Prompt::Program, _)) => Ok(()),
             // What happens next is the daemon's to say.
             Ok(Received::Closed) | Err(_) => self.hang_up(),
         }
@@ -604,7 +606,11 @@ mod tests {
 
     #[test]
     fn people_are_described_once() {
-        let person = |full_name: Option<&str>| Person { name: "al".into(), full_name: full_name.map(str::to_owned) };
+        let person = |full_name: Option<&str>| Person {
+            name: "al".into(),
+            full_name: full_name.map(str::to_owned),
+            home: "/".into(),
+        };
         assert_eq!(described(&person(Some("Alice Example"))), "al (Alice Example)");
         assert_eq!(described(&person(Some("al"))), "al");
         assert_eq!(described(&person(None)), "al");

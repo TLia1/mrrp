@@ -1,0 +1,12 @@
+[theme]
+name = "My theme"
+api = 1                        # version of the @mrrp interface
+slint = "1.19"                 # Slint edition it is written for
+entry = "theme.slint"
+renderer = "cpu"
+
+# [defaults]                   # options that are easier to set here
+# wallpaper = "wallpaper.png"
+
+[images]                       # prepared once per monitor, then cached
+wallpaper = { fit = "cover" }

@@ -2,6 +2,7 @@
 //! touches a key. The same for every login screen.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::config::{Config, DefaultSession, UserList};
 use crate::session::{Kind, Session, SessionId};
@@ -12,6 +13,7 @@ use crate::state::State;
 pub struct Person {
     pub name: String,
     pub full_name: Option<String>,
+    pub home: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +84,10 @@ mod tests {
         let mut remembered = State::default();
         remembered.remember("alice", Some(&id("sway")));
         remembered.remember("bob", Some(&id("gone")));
-        let people = people.iter().map(|name| Person { name: (*name).to_owned(), full_name: None }).collect();
+        let people = people
+            .iter()
+            .map(|name| Person { name: (*name).to_owned(), full_name: None, home: PathBuf::new() })
+            .collect();
         let sessions = ["hidden", "mango", "sway", "x11:plasma"].map(session).to_vec();
         Offer::new(config, remembered, people, sessions)
     }

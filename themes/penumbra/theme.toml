@@ -1,0 +1,14 @@
+# A port of Penumbra's SDDM theme, by lia, under the MIT license.
+
+[theme]
+name = "Penumbra"
+api = 1
+slint = "1.19"
+entry = "theme.slint"
+renderer = "cpu"
+
+[defaults]
+wallpaper = "wallpaper.png"
+
+[images]
+wallpaper = { fit = "cover" }

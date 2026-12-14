@@ -8,16 +8,16 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use drm::control::{connector, crtc};
-use mrrp_core::config::{self, Config};
+use mrrp_core::config::{self, Config, Problem};
 use mrrp_sys::log;
 use mrrp_sys::poller::{Interest, Poller};
-use mrrp_theme::{Choices, Request, Theme, View};
+use mrrp_theme::{Choices, Request, Theme, View, Windows};
 use slint::SharedString;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 use crate::cover::Shown;
 use crate::cursor;
-use crate::display::{Display, Outcome, Windows};
+use crate::display::{Display, Outcome};
 use crate::input::Happening;
 use crate::output::{Card, Monitor, Output, assign};
 use crate::seat::Seat;
@@ -82,6 +82,11 @@ impl Screens {
             by_touch: false,
             refused: Vec::new(),
         }
+    }
+
+    /// What is wrong with the theme, as far as it has been shown.
+    pub fn theme_problems(&self) -> Vec<Problem> {
+        self.theme.problems()
     }
 
     pub fn has_cards(&self) -> bool {
@@ -351,7 +356,7 @@ impl Screens {
                 self.pointer = None;
             }
             // Not for the theme.
-            Happening::SwitchVt(_) => {}
+            Happening::SwitchVt(_) | Happening::DefaultTheme => {}
         }
     }
 

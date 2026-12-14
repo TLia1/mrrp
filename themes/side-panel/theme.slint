@@ -1,0 +1,69 @@
+// The example from docs/DESIGN.md, "A theme from ready-made parts", with the
+// few things more that a theme for everybody needs.
+
+import {
+    CleanButton, Clock, LoginCard, Notice, PowerButtons, SessionButton, Style, UserButtons
+} from "@mrrp-widgets";
+import { Mrrp } from "@mrrp";
+
+export component Greeter inherits Window {
+    in-out property <color> accent <=> Style.accent;   // one option that recolours every part
+    in-out property <color> ink <=> Style.ink;
+    in-out property <color> base <=> Style.base;
+    in property <length> panel: 520px;
+    in property <image> wallpaper;                     // behind the clock
+    in property <bool> primary: true;                  // set by Mrrp, once per monitor
+
+    init => { Style.accent = #f5c2e7; Style.base = #11111b; }
+    background: Style.base;
+    default-font-family: "Inter";
+    forward-focus: login;
+    changed primary => {
+        if self.primary { login.focus(); }
+    }
+
+    // Monitors without the login form have no need for the panel.
+    property <length> left: root.primary ? min(root.panel, root.width / 2) : 0px;
+
+    if root.wallpaper.width > 0: Image {
+        width: 100%;
+        height: 100%;
+        source: root.wallpaper;
+        image-fit: cover;
+    }
+    Rectangle {
+        x: 0px;
+        width: root.left;
+        background: Style.base;
+        Rectangle { background: root.accent.with-alpha(8%); }
+        Rectangle { x: parent.width - 1px; width: 1px; background: root.accent.with-alpha(20%); }
+    }
+    Clock { x: root.left; width: parent.width - root.left; y: parent.height * 36%; }
+
+    login := LoginCard {
+        x: (root.left - self.width) / 2;
+        visible: root.primary;
+    }
+    if root.primary: UserButtons {
+        x: max(32px, (root.left - self.width) / 2);
+        y: 64px;
+        room: root.left - 64px;
+        changed => { login.focus(); }
+    }
+    if root.primary: SessionButton {
+        x: 32px;
+        y: parent.height - 72px;
+        changed => { login.focus(); }
+    }
+    if root.primary && Mrrp.can-start-clean: CleanButton {
+        x: 32px;
+        y: parent.height - 120px;
+        changed => { login.focus(); }
+    }
+    if root.primary: PowerButtons {
+        x: parent.width - self.preferred-width - 32px;
+        y: parent.height - 72px;
+        height: 40px;
+    }
+    if root.primary: Notice { }
+}

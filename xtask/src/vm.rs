@@ -65,7 +65,14 @@ pub fn run(args: &VmArgs) -> Result<()> {
         units.push("mrrp-vm-shell.service".to_owned());
     }
     let screen = if window { Screen::Window } else { Screen::Hidden };
-    let vm = Vm { screen, terminal: args.shell, gpu: args.gpu, units, arguments: Vec::new(), etc: Vec::new() };
+    let mut etc = Vec::new();
+    if let Some(theme) = &args.theme {
+        if !root().join("themes").join(theme).is_dir() {
+            bail!("there is no folder themes/{theme}");
+        }
+        etc.push(("mrrp/mrrp.toml".to_owned(), format!("[greeter]\ntheme = \"{theme}\"\n")));
+    }
+    let vm = Vm { screen, terminal: args.shell, gpu: args.gpu, units, arguments: Vec::new(), etc };
     let dir = target_dir().join("vm");
     let mut vm = vm.prepare(&dir)?;
     if args.shell {
@@ -213,6 +220,8 @@ fn lay_out_share(share: &Path) -> Result<()> {
         fs::create_dir_all(to.parent().expect("a file in /etc"))?;
         fs::copy(&from, to).with_context(|| format!("copying {}", from.display()))?;
     }
+    fs::create_dir_all(etc.join("mrrp"))?;
+    copy_tree(&root().join("themes"), &etc.join("mrrp/themes"))?;
     fs::copy("/etc/ld.so.cache", etc.join("ld.so.cache")).context("copying /etc/ld.so.cache")?;
     // Which fonts there are in /usr. Without the cache, every start would
     // search all of them: a package's installation fills it.
@@ -228,9 +237,9 @@ fn lay_out_share(share: &Path) -> Result<()> {
     let bin = share.join("bin");
     fs::create_dir(&bin)?;
     // As it is installed: optimised, and with panic = "abort".
-    let packages = ["--package", "mrrpd", "--package", "mrrp-greeter", "--package", "mrrp-cli"];
-    cargo(&[&["build", "--quiet", "--release"], &packages[..]].concat())?;
-    for program in ["mrrpd", "mrrp-exec", "mrrp-greeter", "mrrp"] {
+    let packages = ["mrrpd", "mrrp-greeter", "mrrp-greetd", "mrrp-cli"].map(|package| ["--package", package]);
+    cargo(&[&["build", "--quiet", "--release"], packages.as_flattened()].concat())?;
+    for program in ["mrrpd", "mrrp-exec", "mrrp-greeter", "mrrp-greetd", "mrrp"] {
         fs::copy(target_dir().join("release").join(program), bin.join(program))
             .with_context(|| format!("copying {program}"))?;
     }

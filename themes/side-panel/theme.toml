@@ -1,0 +1,10 @@
+[theme]
+name = "Side panel"
+api = 1
+slint = "1.19"
+entry = "theme.slint"
+renderer = "cpu"
+
+[images]
+wallpaper = { fit = "cover" }
+avatar = { size = 84 }

@@ -1,0 +1,522 @@
+// Penumbra's login screen, as its SDDM theme draws it: the clock high in the
+// centre, you and the password field below, over the mountains.
+
+import { Mrrp, Phase, PowerAction } from "@mrrp";
+import { Notice } from "@mrrp-widgets";
+
+// From Penumbra's palette.toml.
+global P {
+    out property <color> shade: #07070b;
+    out property <color> base: #0d0a12;
+    out property <color> surface: #100d18;
+    out property <color> surface-alt: #16111f;
+    out property <color> border: #33263f;
+    out property <color> hover: #38264f;
+    out property <color> mid: #59446a;
+    out property <color> selection: #916dcf;
+    out property <color> on-accent: #100b1b;
+    out property <color> accent-deep: #6d28d9;
+    out property <color> accent: #b69af7;
+    out property <color> accent-bright: #c4a5ff;
+    out property <color> text: #e9e1f5;
+    out property <color> text-soft: #c8bbde;
+    out property <color> muted: #8f809f;
+    out property <color> rose: #ef8fa4;
+    out property <color> amber: #e5c89a;
+    // Every size is designed for a screen of 1280×800 and grows with it.
+    in-out property <length> u: 1px;
+    // But this is as large on every screen: Qt's layout has measured it
+    // before it knows the screen.
+    out property <length> disc: 76px;
+
+    // Qt knows only whole sizes of letters.
+    public pure function letters(size: int) -> length {
+        return round(size * u / 1px) * 1px;
+    }
+}
+
+// The initial of whoever signs in.
+component Disc inherits Rectangle {
+    width: P.disc;
+    height: P.disc;
+    border-radius: self.width / 2;
+    border-width: 2px;
+    border-color: P.accent;
+    background: @linear-gradient(180deg, P.accent 0%, P.accent-deep 100%);
+    Text {
+        text: Mrrp.users.length > 0 ? Mrrp.users[Mrrp.user].initial : "";
+        color: P.on-accent;
+        font-family: "Inter Display";
+        font-weight: 700;
+        font-size: P.letters(30);
+    }
+}
+
+// Who signs in. Pressed, it is the next one: whoever is not in the list is
+// the last, and types their name below.
+component UserName inherits Rectangle {
+    callback changed();
+    property <bool> has-others: Mrrp.users.length > 1;
+
+    function go-on() {
+        if root.has-others {
+            Mrrp.select-user(Mrrp.user + 1 < Mrrp.users.length ? Mrrp.user + 1 : 0);
+            root.changed();
+        }
+    }
+
+    width: 240 * P.u;
+    height: 34 * P.u;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: scope.has-focus ? P.accent : transparent;
+    background: touch.has-hover || scope.has-focus ? P.surface.with-alpha(70%) : transparent;
+    Text {
+        width: parent.width - 16 * P.u;
+        horizontal-alignment: center;
+        overflow: elide;
+        text: Mrrp.users.length == 0 ? "" : Mrrp.users[Mrrp.user].name != "" ? Mrrp.users[Mrrp.user].name : Mrrp.users[Mrrp.user].label;
+        color: P.text;
+        font-weight: 600;
+        font-size: P.letters(15);
+    }
+    scope := FocusScope {
+        enabled: root.has-others;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.go-on();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { enabled: root.has-others; clicked => { root.go-on(); } }
+}
+
+// The keyboard layout that the password is typed in. Pressed, it is the next.
+component LayoutChip inherits Rectangle {
+    callback changed();
+
+    width: label.preferred-width + 16 * P.u;
+    height: 26 * P.u;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: P.border;
+    background: touch.has-hover ? P.hover : transparent;
+    label := Text {
+        text: Mrrp.layouts.length > 0 ? Mrrp.layouts[Mrrp.layout].label.to-uppercase() : "";
+        color: P.text-soft;
+        font-size: P.letters(11);
+        font-weight: 700;
+    }
+    touch := TouchArea {
+        clicked => {
+            Mrrp.next-layout();
+            root.changed();
+        }
+    }
+}
+
+component PasswordField inherits Rectangle {
+    in property <bool> busy;
+    property <bool> has-focus: field.has-focus && !root.busy;
+
+    function sign-in() {
+        if !root.busy {
+            Mrrp.submit(field.text);
+            field.text = "";
+            field.focus();
+        }
+    }
+
+    forward-focus: field;
+    width: 320 * P.u;
+    height: 52 * P.u;
+    border-radius: self.height / 2;
+    border-width: root.has-focus ? 2px : 1px;
+    border-color: Mrrp.phase == Phase.failed ? P.rose : root.has-focus ? P.accent : P.accent.with-alpha(34%);
+    background: P.surface.with-alpha(88%);
+
+    field := TextInput {
+        // As much to the left as the buttons take to the right.
+        width: parent.width - 2 * (54 * P.u + (chip.visible ? chip.width + 10 * P.u : 0px));
+        height: 100%;
+        read-only: root.busy;
+        single-line: true;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: P.text;
+        selection-background-color: P.selection;
+        selection-foreground-color: #ffffff;
+        font-size: P.letters(15);
+        text-cursor-width: root.busy ? 0px : 1px;
+        input-type: Mrrp.prompt-secret ? InputType.password : InputType.text;
+        accessible-label: Mrrp.prompt;
+        accepted => { root.sign-in(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if self.text == "" {
+                    Mrrp.cancel();
+                }
+                self.text = "";
+                return accept;
+            }
+            reject
+        }
+    }
+    // Whoever has the cursor in an empty field knows what it is for, unless
+    // something else is asked than usual.
+    if field.text == "" && (!root.has-focus || Mrrp.prompt != "Password"): Text {
+        width: field.width;
+        horizontal-alignment: center;
+        overflow: elide;
+        text: Mrrp.prompt;
+        color: P.muted;
+        font-size: P.letters(15);
+    }
+    chip := LayoutChip {
+        x: parent.width - 54 * P.u - self.width;
+        visible: Mrrp.layouts.length > 1;
+        changed => { field.focus(); }
+    }
+    Rectangle {
+        x: parent.width - 46 * P.u;
+        width: 40 * P.u;
+        height: 40 * P.u;
+        border-radius: self.width / 2;
+        background: submit.has-hover ? P.accent-bright : P.accent;
+        animate background { duration: 160ms; }
+        opacity: root.busy ? 0.5 : 1;
+        Text { text: "→"; color: P.on-accent; font-weight: 700; font-size: P.letters(18); }
+        submit := TouchArea { clicked => { root.sign-in(); } }
+    }
+}
+
+// Below the password: what is going on, what went wrong, or Caps Lock.
+component Status inherits Text {
+    in property <bool> busy;
+    property <bool> is-wrong: Mrrp.phase == Phase.failed;
+
+    // PAM's and the session's own words say more, if there are any.
+    text: root.busy ? "Signing in…" : Mrrp.message == "Wrong name or password." ? "Sign-in failed. Please try again." : Mrrp.message != "" ? Mrrp.message : Mrrp.caps-lock ? "Caps Lock is on" : "";
+    color: root.busy ? P.text-soft : root.is-wrong ? P.rose : Mrrp.message != "" ? P.text-soft : P.amber;
+    font-size: P.letters(12);
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+// The session, in a box that opens.
+component SessionBox inherits Rectangle {
+    in-out property <bool> is-open;
+
+    width: 220 * P.u;
+    height: 34 * P.u;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: P.accent.with-alpha(16%);
+    background: touch.has-hover ? P.hover.with-alpha(80%) : P.surface.with-alpha(60%);
+    visible: Mrrp.sessions.length > 0;
+    Text {
+        x: 4px;
+        width: parent.width - 28px;
+        text: Mrrp.sessions.length > 0 ? Mrrp.sessions[Mrrp.session].label : "";
+        color: P.text-soft;
+        font-size: P.letters(12);
+        overflow: elide;
+    }
+    Path {
+        x: parent.width - 14px;
+        width: 8px;
+        height: 4px;
+        viewbox-width: 8;
+        viewbox-height: 4;
+        fill: P.text-soft;
+        MoveTo { x: 0; y: 0; }
+        LineTo { x: 8; y: 0; }
+        LineTo { x: 4; y: 4; }
+        Close { }
+    }
+    touch := TouchArea { clicked => { root.is-open = !root.is-open; } }
+}
+
+component SessionList inherits Rectangle {
+    callback chosen();
+
+    width: 220 * P.u;
+    height: rows.preferred-height + 2px;
+    background: P.surface-alt;
+    border-width: 1px;
+    border-color: P.shade;
+    rows := VerticalLayout {
+        padding: 1px;
+        for session[index] in Mrrp.sessions: Rectangle {
+            height: 27 * P.u;
+            background: index == Mrrp.session || touch.has-hover ? P.selection : transparent;
+            Text {
+                x: 6px;
+                text: session.label;
+                color: index == Mrrp.session ? #ffffff : P.text;
+                font-size: P.letters(12);
+                font-weight: index == Mrrp.session ? 700 : 400;
+            }
+            touch := TouchArea {
+                clicked => {
+                    Mrrp.session = index;
+                    root.chosen();
+                }
+            }
+        }
+    }
+}
+
+component FooterButton inherits Rectangle {
+    in property <string> text;
+    callback clicked <=> touch.clicked;
+
+    width: label.preferred-width + 28 * P.u;
+    height: 34 * P.u;
+    border-radius: self.height / 2;
+    background: touch.has-hover ? P.hover.with-alpha(80%) : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    label := Text {
+        text: root.text;
+        color: touch.has-hover ? P.text : P.muted;
+        font-size: P.letters(12);
+    }
+    touch := TouchArea { }
+}
+
+component DialogButton inherits Rectangle {
+    in property <string> text;
+    callback clicked;
+    property <bool> is-lit: touch.has-hover || scope.has-focus;
+
+    forward-focus: scope;
+    width: 79 * P.u;
+    height: 22 * P.u;
+    border-width: 1px;
+    border-color: root.is-lit ? P.accent : #5f5172;
+    // What Qt makes of P.hover.
+    background: @linear-gradient(180deg, #574570 0%, #4d3c63 100%);
+    Text { text: root.text; color: P.accent; font-size: P.letters(13); }
+    scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+// Before what cannot be undone.
+component PowerDialog inherits Rectangle {
+    in property <PowerAction> action;
+    callback closed();
+
+    background: #00000012;
+    // Nothing behind it can be pressed.
+    TouchArea { }
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.closed();
+                return accept;
+            }
+            reject
+        }
+        Rectangle {
+            width: 178 * P.u;
+            height: 75 * P.u;
+            background: P.surface-alt;
+            border-width: 1px;
+            border-color: P.mid;
+            Text {
+                x: 6 * P.u;
+                y: 6 * P.u;
+                text: root.action == PowerAction.restart ? "Restart computer?" : "Shut down computer?";
+                color: P.text;
+                font-size: P.letters(13);
+                font-weight: 700;
+            }
+            HorizontalLayout {
+                x: 6 * P.u;
+                y: parent.height - 28 * P.u;
+                width: parent.width - 12 * P.u;
+                height: 22 * P.u;
+                spacing: 8 * P.u;
+                DialogButton {
+                    text: "OK";
+                    clicked => {
+                        Mrrp.power(root.action);
+                        root.closed();
+                    }
+                }
+                cancel := DialogButton { text: "Cancel"; clicked => { root.closed(); } }
+            }
+        }
+    }
+    init => { cancel.focus(); }
+}
+
+export component Greeter inherits Window {
+    in property <image> wallpaper;
+    in property <string> wordmark: "PENUMBRA";
+    // Set by Mrrp, once per monitor.
+    in property <bool> primary: true;
+
+    property <bool> busy: Mrrp.phase == Phase.busy || Mrrp.phase == Phase.starting;
+    property <bool> asks-first;
+    property <PowerAction> power;
+    property <float> shown: 0;
+    // What QML calls Easing.OutCubic.
+    animate shown { duration: 840ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+
+    background: P.shade;
+    default-font-family: "Inter";
+    forward-focus: password;
+    changed primary => {
+        if self.primary {
+            password.focus();
+        }
+    }
+    init => {
+        P.u = max(1, min(root.width / 1280px, root.height / 800px)) * 1px;
+        root.shown = 1;
+    }
+    changed width => { P.u = max(1, min(root.width / 1280px, root.height / 800px)) * 1px; }
+    changed height => { P.u = max(1, min(root.width / 1280px, root.height / 800px)) * 1px; }
+
+    Image { width: 100%; height: 100%; source: root.wallpaper; image-fit: cover; }
+    // Darker toward the bottom, where the password field is.
+    Rectangle {
+        background: @linear-gradient(180deg, P.base.with-alpha(25%) 0%, P.base.with-alpha(35%) 55%, P.base.with-alpha(78%) 100%);
+    }
+    TouchArea {
+        clicked => {
+            sessions.is-open = false;
+            password.focus();
+        }
+    }
+
+    // The clock. Its digits are all as wide, so they stay where they are
+    // when another minute begins.
+    clock := HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        y: round(root.height * 0.2 / 1px) * 1px;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        opacity: root.shown;
+        for character in Mrrp.time-characters: Rectangle {
+            width: character.is-float() ? 73 * P.u - 1px : label.preferred-width - 1px;
+            height: label.preferred-height;
+            label := Text {
+                // Between digits, Inter would do this by itself.
+                y: character == ":" ? -13.5 * P.u : 0px;
+                text: character;
+                color: P.text;
+                font-family: "Inter Display";
+                font-weight: 300;
+                font-size: P.letters(112);
+            }
+        }
+    }
+    Text {
+        y: clock.y + clock.height;
+        width: 100%;
+        horizontal-alignment: center;
+        opacity: root.shown;
+        text: Mrrp.date.to-uppercase();
+        color: P.accent;
+        font-size: P.letters(14);
+        letter-spacing: 3 * P.u;
+    }
+
+    // You and your password
+    login := Rectangle {
+        x: 0px;
+        y: round(root.height * 0.56 / 1px) * 1px;
+        width: 100%;
+        height: P.disc + 160 * P.u;
+        opacity: root.shown;
+        visible: root.primary;
+        Disc { y: 0px; visible: Mrrp.users.length > 0; }
+        UserName { y: P.disc + 14 * P.u; changed => { password.focus(); } }
+        password := PasswordField {
+            y: P.disc + 66 * P.u;
+            busy: root.busy;
+            visible: Mrrp.phase != Phase.idle;
+        }
+        Status {
+            y: P.disc + 132 * P.u;
+            width: min(parent.width, 480 * P.u);
+            busy: root.busy;
+        }
+    }
+
+    // The wordmark, the session, and power
+    Text {
+        x: 32 * P.u;
+        y: root.height - 32 * P.u - self.height;
+        opacity: root.shown;
+        text: root.wordmark;
+        color: P.accent.with-alpha(80%);
+        font-size: P.letters(11);
+        font-weight: 600;
+        letter-spacing: 5 * P.u;
+    }
+    if root.primary: HorizontalLayout {
+        x: root.width - self.width - 24 * P.u;
+        y: root.height - 58 * P.u;
+        width: self.preferred-width;
+        spacing: 6 * P.u;
+        opacity: root.shown;
+        if Mrrp.can-start-clean: FooterButton {
+            text: Mrrp.clean ? "Without your shell's settings" : "Try without your shell's settings";
+            clicked => {
+                Mrrp.clean = !Mrrp.clean;
+                password.focus();
+            }
+        }
+        SessionBox { is-open <=> sessions.is-open; }
+        if Mrrp.can-suspend: FooterButton { text: "Suspend"; clicked => { Mrrp.power(PowerAction.suspend); } }
+        if Mrrp.can-hibernate: FooterButton { text: "Hibernate"; clicked => { Mrrp.power(PowerAction.hibernate); } }
+        if Mrrp.can-restart: FooterButton {
+            text: "Restart";
+            clicked => {
+                root.power = PowerAction.restart;
+                root.asks-first = true;
+            }
+        }
+        if Mrrp.can-power-off: FooterButton {
+            text: "Shut down";
+            clicked => {
+                root.power = PowerAction.power-off;
+                root.asks-first = true;
+            }
+        }
+    }
+    sessions := SessionList {
+        in-out property <bool> is-open;
+        x: root.width - 498 * P.u;
+        y: root.height - 24 * P.u - self.height + 2px;
+        visible: self.is-open && root.primary;
+        chosen => {
+            self.is-open = false;
+            password.focus();
+        }
+    }
+    if root.asks-first && root.primary: PowerDialog {
+        width: 100%;
+        height: 100%;
+        action: root.power;
+        closed => {
+            root.asks-first = false;
+            password.focus();
+        }
+    }
+    if root.primary: Notice { }
+}

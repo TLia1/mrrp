@@ -2,7 +2,27 @@
 
 A display manager for Linux: it draws the login screen, checks who you are, starts your session and gets out of the way. Themes can look like anything, and almost nothing stays in memory while you work.
 
-**Status: M4, the change from the login screen to the desktop.** The boot splash stays until the login screen is there, and that stays until the desktop has drawn something, so there is always a picture. A desktop that crashes or shows nothing leads back, with the reason. The login screen draws on every monitor without an X server or a compositor, offers the users and Wayland sessions that are installed, and starts one properly, with the variables from the user's login shell. There is one built-in theme. [`mrrp.toml`](packaging/mrrp.toml) has the settings, and `mrrp check` finds mistakes in it. If the graphics fail, a text prompt takes over. So far, all of this has only been tried in a virtual machine. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
+**Status: M5, themes.** The boot splash stays until the login screen is there, and that stays until the desktop has drawn something, so there is always a picture. A desktop that crashes or shows nothing leads back, with the reason. The login screen draws on every monitor without an X server or a compositor, offers the users and Wayland sessions that are installed, and starts one properly, with the variables from the user's login shell. [`mrrp.toml`](packaging/mrrp.toml) has the settings, and `mrrp check` finds mistakes in it. The theme is one line in that file. If it is broken, the default theme takes over, and if the graphics fail, a text prompt. So far, all of this has only been tried in a virtual machine. Do not replace your display manager with it: try it in the virtual machine, or [on a spare VT](docs/DESIGN.md#trying-it-on-a-spare-vt). The [design document](docs/DESIGN.md) has the plan.
+
+## Themes
+
+| `default` | `side-panel` | `penumbra` |
+| --- | --- | --- |
+| A clock and the password field in the centre | A panel on the left, in one colour | A port of Penumbra's SDDM theme, over mountains |
+
+A theme is a folder with a [Slint](https://slint.dev) file. To see one in a window, with made-up users, that follows each change you save:
+
+```bash
+cargo run --release -p mrrp-preview -- themes/penumbra
+```
+
+To start one of your own, in a new folder:
+
+```bash
+cargo run --release -p mrrp-cli -- theme new ./my-theme
+```
+
+Once it is in `/etc/mrrp/themes`, `mrrp theme apply my-theme` uses it, and `mrrp theme options` says what can be set without touching it. [The design document](docs/DESIGN.md#theme-engine) explains what a theme can know and do. Any program that speaks greetd's protocol can be the login screen as well: see `greeter.command` in [`mrrp.toml`](packaging/mrrp.toml).
 
 ## Developing
 
@@ -27,6 +47,12 @@ Mrrp's login screen, in a window (user `tester`, password `mrrp`):
 cargo xtask vm
 ```
 
+The login screen with another theme:
+
+```bash
+cargo xtask vm --theme penumbra
+```
+
 The scenarios that run in the VM:
 
 ```bash
@@ -36,10 +62,12 @@ cargo xtask test
 What CI checks:
 
 ```bash
-cargo xtask lint && cargo test --workspace
+cargo xtask lint && cargo test --workspace && cargo xtask golden
 ```
 
-The fuzz targets `config`, `session_file` and `messages` need a nightly compiler and `cargo install cargo-fuzz`. They start from the examples in the last folder:
+The last one compares the bundled themes with the pictures in `tests/golden`. If they were meant to change, `cargo xtask golden --update` draws them anew.
+
+The fuzz targets `config`, `session_file`, `messages` and `greetd` need a nightly compiler and `cargo install cargo-fuzz`. They start from the examples in the last folder:
 
 ```bash
 mkdir -p fuzz/corpus/config && cargo +nightly fuzz run config fuzz/corpus/config packaging
@@ -51,6 +79,10 @@ mkdir -p fuzz/corpus/session_file && cargo +nightly fuzz run session_file fuzz/c
 
 ```bash
 cargo +nightly fuzz run messages
+```
+
+```bash
+cargo +nightly fuzz run greetd
 ```
 
 [tests/vm](tests/vm/README.md) explains the VM, and how to log in to it.

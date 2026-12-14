@@ -33,6 +33,12 @@ pub const ALL: &[&str] = &[
     "suspend",
     "hanging-greeter",
     "crashing-greeter",
+    "themes",
+    "broken-theme",
+    "frozen-theme",
+    "no-fonts",
+    "power",
+    "greeter-command",
     "crash-late",
     "no-picture",
     "plymouth",
@@ -58,6 +64,7 @@ impl Needs {
     fn of(name: &str) -> Self {
         let minutes = match name {
             "stall" | "hundred-logins" => 10,
+            "hanging-greeter" | "frozen-theme" => 2,
             _ => 1,
         };
         Self { limit: Duration::from_secs(minutes * 60), from_boot: name.starts_with("plymouth") }

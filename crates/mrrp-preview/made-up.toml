@@ -1,0 +1,41 @@
+# What mrrp-preview shows, unless `--data` names another file like this one.
+# Everything in it is made up, and everything can be left out.
+
+time = "12:34"
+date = "Monday 14 December"
+hostname = "wonderland"
+layouts = ["us", "fr"]
+power = ["suspend", "restart", "power-off"]
+notice = "mrrp.toml:12:9 clock.time: expected a string, not a number"   # F8 shows it
+error = "Wrong name or password."      # for the answer "wrong"
+
+# The first one is selected.
+[[users]]
+name = "alice"
+label = "Alice Liddell"
+# avatar = "alice.png"                  # relative to this file
+
+[[users]]
+name = "hatter"
+label = "The Hatter"
+logged_in = true
+
+[[sessions]]
+id = "mango"
+label = "Mango"
+
+[[sessions]]
+id = "plasma"
+label = "Plasma"
+
+# What is asked, one after the other.
+[[prompts]]
+text = "Password"
+
+[[prompts]]
+text = "One-time code"
+secret = false
+
+[[prompts]]
+text = "New password"
+message = "Your password has expired."

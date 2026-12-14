@@ -1,0 +1,83 @@
+// The theme that is also built into the greeter, for when no other works. It
+// needs nothing but the font that is built in as well.
+
+import { Mrrp, Phase } from "@mrrp";
+import {
+    CleanButton, Clock, LoginCard, Notice, PowerButtons, SessionButton, Style, UserButtons
+} from "@mrrp-widgets";
+
+export component Greeter inherits Window {
+    in-out property <color> accent <=> Style.accent;
+    in-out property <color> ink <=> Style.ink;
+    in-out property <color> base <=> Style.base;
+    in-out property <color> alarm <=> Style.alarm;
+    in-out property <length> radius <=> Style.radius;
+    in property <image> wallpaper;
+    // How much darker the wallpaper is, from 0 to 1.
+    in property <float> dim: 0.35;
+    in property <string> font: "Inter";
+    // Set by Mrrp, once per monitor.
+    in property <bool> primary: true;
+
+    background: @linear-gradient(160deg, root.base.brighter(25%) 0%, root.base 45%, root.base.darker(45%) 100%);
+    default-font-family: root.font;
+    default-font-size: 14px;
+    forward-focus: login;
+    // Another monitor has been unplugged, and this one takes its place.
+    changed primary => {
+        if self.primary {
+            login.focus();
+        }
+    }
+
+    if root.wallpaper.width > 0: Image {
+        width: 100%;
+        height: 100%;
+        source: root.wallpaper;
+        image-fit: cover;
+        Rectangle { background: #000000.with-alpha(root.dim); }
+    }
+
+    Clock {
+        y: root.height * 12%;
+        width: 100%;
+        size: max(64px, min(112px, root.height * 12%));
+    }
+
+    login := LoginCard {
+        x: (root.width - self.width) / 2;
+        y: root.height * 46%;
+        visible: root.primary;
+    }
+
+    // A third of the width for each: sessions, people, power.
+    if root.primary && Mrrp.phase != Phase.starting: Rectangle {
+        x: 24px;
+        y: root.height - 64px;
+        width: root.width - 48px;
+        height: 40px;
+
+        HorizontalLayout {
+            x: 0px;
+            spacing: 8px;
+            alignment: start;
+            SessionButton { changed => { login.focus(); } }
+            if Mrrp.can-start-clean: CleanButton { changed => { login.focus(); } }
+        }
+        UserButtons {
+            x: (parent.width - self.width) / 2;
+            room: root.width / 3;
+            changed => { login.focus(); }
+        }
+        PowerButtons { x: parent.width - self.width; }
+    }
+
+    Text {
+        x: 24px;
+        y: 20px;
+        visible: Mrrp.notice == "" || !root.primary;
+        text: Mrrp.hostname;
+        color: root.ink.with-alpha(50%);
+    }
+    if root.primary: Notice { }
+}

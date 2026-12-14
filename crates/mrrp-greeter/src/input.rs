@@ -36,6 +36,8 @@ pub enum Happening {
     Repeat(SharedString),
     Release(SharedString),
     SwitchVt(i32),
+    /// Somebody cannot do anything with the theme.
+    DefaultTheme,
     /// The pointer has been moved by this many pixels.
     Move(f64, f64),
     /// It has been put somewhere: 0 to 1 from left to right, and from top to
@@ -150,6 +152,7 @@ impl Input {
             Effect::Press(text) => Some(Happening::Press(text)),
             Effect::Release(text) => Some(Happening::Release(text)),
             Effect::SwitchVt(vt) => Some(Happening::SwitchVt(vt)),
+            Effect::DefaultTheme => Some(Happening::DefaultTheme),
             Effect::NextLayout => {
                 self.keyboard.next_layout();
                 None

@@ -1,6 +1,7 @@
 //! From TOML text to typed values. Whatever is wrong becomes a [`Problem`]
 //! with its place in the file, and reading goes on.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -169,13 +170,32 @@ impl<'a> Section<'a> {
         }
     }
 
-    /// A table whose keys somebody else knows.
-    pub fn foreign(&mut self, key: &'static str) {
-        if let Some(value) = self.look_up(key)
-            && let Err(mistake) = table(value)
-        {
-            self.report(key, mistake);
+    /// Goes through the table `key`, whose names and values somebody else
+    /// knows.
+    pub fn entries(
+        &mut self,
+        key: &'static str,
+        mut read: impl FnMut(&Self, &Spanned<Cow<'_, str>>, &Spanned<DeValue<'_>>) -> Result<(), Mistake>,
+    ) {
+        let Some(value) = self.look_up(key) else { return };
+        let entries = match table(value) {
+            Ok(entries) => entries,
+            Err(mistake) => return self.report(key, mistake),
+        };
+        for (name, value) in entries {
+            if let Err(mistake) = read(self, name, value) {
+                self.report(&format!("{key}.{}", name.get_ref()), mistake);
+            }
         }
+    }
+
+    /// The file that is being read.
+    pub fn file(&self) -> &Path {
+        self.source.file
+    }
+
+    pub fn place(&self, span: Range<usize>) -> Place {
+        place(self.source.text, span.start)
     }
 
     fn look_up(&mut self, key: &'static str) -> Option<&'a Spanned<DeValue<'a>>> {
@@ -295,7 +315,7 @@ fn one_of(words: &[String]) -> String {
 }
 
 /// The word that `typed` was probably meant to be.
-fn nearest<'a>(typed: &str, words: &[&'a str]) -> Option<&'a str> {
+pub fn nearest<'a>(typed: &str, words: &[&'a str]) -> Option<&'a str> {
     // One mistake in three letters: further off it is another word.
     let limit = (typed.chars().count() / 3).clamp(1, 3);
     words.iter().map(|word| (distance(typed, word), *word)).filter(|(d, _)| *d <= limit).min().map(|(_, word)| word)

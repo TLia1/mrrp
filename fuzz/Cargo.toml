@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 mrrp-core = { path = "../crates/mrrp-core" }
+mrrp-greetd = { path = "../crates/mrrp-greetd" }
 
 [[bin]]
 name = "config"
@@ -34,6 +35,13 @@ bench = false
 [[bin]]
 name = "messages"
 path = "targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "greetd"
+path = "targets/greetd.rs"
 test = false
 doc = false
 bench = false

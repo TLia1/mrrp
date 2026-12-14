@@ -200,10 +200,16 @@ pub fn suspend() -> Result<()> {
     Ok(())
 }
 
-/// One that does not answer is replaced by the text greeter.
+/// One that does not answer is replaced by one with the default theme, and
+/// that by the text greeter.
 pub fn hanging() -> Result<()> {
     configure_desktop()?;
     let seat = start()?;
+    let first = greeter()?;
+    run("kill", &["-STOP", &first.to_string()])?;
+    let took = wait_longer(HANG_LIMIT, "another one takes over", || is_replaced(first))?;
+    println!("ok: another one is there after {:.1} s", took.as_secs_f32());
+    wait_for("it is ready", || Ok(ready_lines()? == 2))?;
     run("kill", &["-STOP", &greeter()?.to_string()])?;
     let took = wait_longer(HANG_LIMIT, "the text greeter takes over", asks_for_name)?;
     println!("ok: the text greeter asks for a name after {:.1} s", took.as_secs_f32());
@@ -214,8 +220,8 @@ pub fn hanging() -> Result<()> {
     Ok(())
 }
 
-/// One that crashes gets a second chance, and no third. A panic ends with
-/// this signal.
+/// After one that crashes comes one with the default theme, which has fewer
+/// reasons to, and then no third. A panic ends with this signal.
 pub fn crashing() -> Result<()> {
     configure_desktop()?;
     let seat = start()?;
@@ -248,7 +254,7 @@ pub fn ready() -> Result<()> {
 }
 
 pub fn greeters() -> Result<Vec<u32>> {
-    processes(&[PROGRAM])
+    Ok([processes(&[PROGRAM])?, processes(&[PROGRAM, "--default-theme"])?].concat())
 }
 
 pub fn greeter() -> Result<u32> {

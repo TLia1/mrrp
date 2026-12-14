@@ -11,6 +11,7 @@ mod broken_service;
 mod choose_session;
 mod crash_late;
 mod exit_at_once;
+mod foreign;
 mod graphical;
 mod hundred_logins;
 mod inside;
@@ -27,6 +28,7 @@ mod root;
 mod seat;
 mod shells;
 mod stall;
+mod themes;
 mod wrong_password;
 
 use std::process::ExitCode;
@@ -79,10 +81,18 @@ fn run(name: &str) -> Result<()> {
         "plymouth-text" => plymouth::text(),
         "plymouth-hanging" => plymouth::hanging(),
         "plymouth-early" => plymouth::early(),
+        "themes" => themes::themes(),
+        "broken-theme" => themes::broken(),
+        "frozen-theme" => themes::frozen(),
+        "no-fonts" => themes::no_fonts(),
+        "power" => themes::power(),
+        "greeter-command" => foreign::run(),
         "stall" => stall::run(),
         "hundred-logins" => hundred_logins::run(),
         // What the desktop starts in those that have one.
         inside::NAME => inside::run(),
+        // And what `greeter-command` has for a login screen.
+        foreign::GREETER => foreign::greeter(),
         _ => bail!("no scenario is called {name:?}"),
     }
 }

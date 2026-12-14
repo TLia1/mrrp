@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
-use mrrp_core::config::Config;
+use mrrp_core::config::{Config, PowerAction};
 use mrrp_core::message::{FromGreeter, FromWorker, GreeterKind, Job, ToGreeter, ToWorker, VERSION};
 use mrrp_core::seat::{Action, Event, Rules, Seat, Start, WorkerId};
 use mrrp_core::state::{self, State};
@@ -38,11 +38,15 @@ const STARTED: &str = "/run/mrrp/started";
 /// Talks to the boot splash, if there is one.
 const PLYMOUTH: &str = "/usr/bin/plymouth";
 
+/// Ends the boot splash if it hangs, and the computer's day.
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
+
 /// The boot splash uses this VT.
 const FIRST_VT: u32 = 1;
 
-pub fn run(vt: u32, greeter: GreeterKind) -> io::Result<()> {
-    let mut daemon = Daemon::new(vt, greeter)?;
+/// With `text`, the login screen is never the graphical one.
+pub fn run(vt: u32, text: bool) -> io::Result<()> {
+    let mut daemon = Daemon::new(vt, text)?;
     daemon.tell(Event::Time)?;
     tell_systemd("READY=1");
     let result = daemon.run();
@@ -134,7 +138,7 @@ impl Source {
 }
 
 impl Daemon {
-    fn new(vt: u32, greeter: GreeterKind) -> io::Result<Self> {
+    fn new(vt: u32, text: bool) -> io::Result<Self> {
         let (release, acquire) = signals::for_vt();
         let wanted = [signals::TERMINATE, signals::INTERRUPT, signals::HANG_UP, release, acquire];
         let signals = Signals::block(&wanted).during("blocking signals")?;
@@ -148,7 +152,7 @@ impl Daemon {
         log!("login screen on VT {vt}, VT {front} is in front");
         let rules = read_rules();
         let remembered = State::load(Path::new(state::FILE));
-        let start = Start { vt, front, greeter, at_boot: is_first_start(), splash: vt == FIRST_VT };
+        let start = Start { vt, front, text, at_boot: is_first_start(), splash: vt == FIRST_VT };
         let seat = Seat::new(start, rules, remembered, Instant::now());
         Ok(Self {
             seat,
@@ -215,7 +219,7 @@ impl Daemon {
             Action::KillSplash => {
                 let ended: Answer = |_| Event::SplashEnded;
                 let args = ["kill", "--signal=KILL", "plymouth-start.service"];
-                if !self.run_helper("/usr/bin/systemctl", &args, Some(ended)) {
+                if !self.run_helper(SYSTEMCTL, &args, Some(ended)) {
                     return Ok(Some(Event::SplashEnded));
                 }
             }
@@ -271,6 +275,15 @@ impl Daemon {
                 if let Err(e) = state.save(Path::new(state::FILE)) {
                     log!("writing {}: {e}", state::FILE);
                 }
+            }
+            Action::Power(action) => {
+                let verb = match action {
+                    PowerAction::Suspend => "suspend",
+                    PowerAction::Hibernate => "hibernate",
+                    PowerAction::Restart => "reboot",
+                    PowerAction::PowerOff => "poweroff",
+                };
+                self.run_helper(SYSTEMCTL, &[verb], None);
             }
             Action::Log(line) => log!("{line}"),
             Action::Exit => self.outcome = Some(Ok(())),

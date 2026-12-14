@@ -4,26 +4,30 @@
 #![forbid(unsafe_code)]
 
 mod sddm;
+mod theme;
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
-use mrrp_core::config::{Config, Problem, Severity};
+use mrrp_core::config::{Config, FOLDER, MAIN_FILE, Problem, Severity};
 
 #[derive(Debug, Parser)]
 #[command(name = "mrrp", version, about = "Manages the Mrrp display manager")]
 enum Cli {
-    /// Look for mistakes in the configuration.
+    /// Look for mistakes in the configuration and the theme.
     ///
-    /// Reads it as the login screen does. Fails if a setting has no effect
+    /// Reads them as the login screen does. Fails if a setting has no effect
     /// because of a mistake, not if there are only warnings.
     Check {
         /// Check only this file, for example before it goes to /etc/mrrp
         /// [default: /etc/mrrp/mrrp.toml and /etc/mrrp/conf.d/*.toml].
         file: Option<PathBuf>,
     },
+    /// Choose, change and write themes.
+    #[command(subcommand)]
+    Theme(theme::Command),
     /// Print the mrrp.toml that does the same as this computer's SDDM configuration.
     ImportSddm,
 }
@@ -31,9 +35,18 @@ enum Cli {
 fn main() -> ExitCode {
     let (text, code) = match Cli::parse() {
         Cli::Check { file } => {
-            let (_, problems) = file.map_or_else(Config::load, |file| Config::load_file(&file));
+            let (config, mut problems) = file.as_deref().map_or_else(Config::load, Config::load_file);
+            let file = file.unwrap_or_else(|| Path::new(FOLDER).join(MAIN_FILE));
+            problems.extend(theme::check(&config, &file));
             report(&problems)
         }
+        Cli::Theme(command) => match theme::run(command) {
+            Ok(text) => (text, ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("mrrp: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
         Cli::ImportSddm => (sddm::import(), ExitCode::SUCCESS),
     };
     // Whoever has closed the pipe has seen enough.

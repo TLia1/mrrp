@@ -5,7 +5,9 @@
 //! and column, costs no more than the setting it is about, and never keeps
 //! anyone from logging in.
 
+mod options;
 mod reader;
+mod theme;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,8 +18,10 @@ use serde::{Deserialize, Serialize};
 use toml::Spanned;
 use toml::de::DeValue;
 
+pub use options::{Loose, Options, Setting, from_argument, normalised};
 use reader::{Mistake, Section, Value, Word};
-pub use reader::{Place, Problem, Severity, summary};
+pub use reader::{Place, Problem, Severity, nearest, summary};
+pub use theme::{Fit, Recipe, THEME_FILE, THEMES, ThemeFile, is_theme_name, with_theme};
 
 use crate::session::{Kind, Session, SessionId};
 
@@ -26,7 +30,7 @@ pub const FOLDER: &str = "/etc/mrrp";
 
 /// The file that people edit, and the folder with fragments that are read
 /// after it.
-const MAIN_FILE: &str = "mrrp.toml";
+pub const MAIN_FILE: &str = "mrrp.toml";
 const FRAGMENTS: &str = "conf.d";
 
 /// The format that this Mrrp reads.
@@ -36,6 +40,7 @@ const VERSION: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Config {
     pub greeter: Greeter,
+    pub theme_options: Options,
     pub display: Display,
     pub cursor: Cursor,
     pub input: Input,
@@ -63,7 +68,7 @@ pub enum Renderer {
     Gpu,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PowerAction {
     Suspend,
     Hibernate,
@@ -333,7 +338,7 @@ impl Config {
             s.read("command", &mut self.greeter.command);
         });
         // The theme says which ones there are.
-        root.foreign("theme_options");
+        root.options("theme_options", &mut self.theme_options);
         root.section("display", |s| {
             s.read("scale", &mut self.display.scale);
             s.read("primary", &mut self.display.primary);
@@ -581,6 +586,8 @@ mod tests {
     fn another_config() -> Config {
         Config {
             greeter: Greeter { theme: "x".into(), renderer: Renderer::Gpu, power: vec![], idle_exit: 1, command: None },
+            // The theme has the defaults of these.
+            theme_options: Options::new(),
             display: Display {
                 scale: Scale::Fixed(2.0),
                 primary: Monitor::This("x".into()),
@@ -631,6 +638,7 @@ mod tests {
         assert_eq!(config.autologin.user.as_deref(), Some("alice"));
         assert_eq!(config.autologin.session, Some(session("mango")));
         assert!(config.greeter.command.is_some());
+        assert_eq!(config.theme_options.len(), 2);
         assert_eq!(config.display.outputs.len(), 1);
     }
 

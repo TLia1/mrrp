@@ -13,8 +13,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use mrrp_core::config::{Config, Environment};
-use mrrp_core::message::{Answer, FromWorker, GreeterKind, Job, Login, Prompt, Running, ToWorker, VERSION};
-use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session, SessionId};
+use mrrp_core::message::{
+    Answer, FromWorker, GreeterKind, Job, Login, Program, Prompt, Running, ToWorker, VERSION, Wanted,
+};
+use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session};
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::pam::{self, Account, Question, Transaction};
 use mrrp_sys::poller::{Interest, Poller};
@@ -42,8 +44,12 @@ const GREETER_LOG: &str = "mrrp-greeter";
 /// Builds the session's environment.
 const LAUNCHER: &str = "mrrp-exec";
 
-/// Draws the login screen.
+/// Draws the login screen, with this option always the same one.
 const GRAPHICAL_GREETER: &str = "mrrp-greeter";
+const DEFAULT_THEME: &str = "--default-theme";
+
+/// Runs the program from `greeter.command`.
+const FOREIGN_GREETER: &str = "mrrp-greetd";
 
 /// A program that is installed next to this one. If this one's file has been
 /// replaced, that is where the new ones are, too.
@@ -119,7 +125,7 @@ impl Worker {
     fn login(&mut self, login: &Login, greeter: Option<Channel<Prompt, Answer>>) -> io::Result<()> {
         let rules = if greeter.is_some() { LOGIN_RULES } else { AUTOLOGIN_RULES };
         // Before the password: it would be typed for nothing.
-        let session = match find_session(login.session.as_ref()) {
+        let session = match find_session(&login.session) {
             Ok(session) => session,
             Err(e) => return self.fail(e),
         };
@@ -136,12 +142,22 @@ impl Worker {
             Ok(user) => user,
             Err(refusal) => return self.refuse(&pam, login, &refusal, greeter.as_deref()),
         };
-        // The password is no longer needed, and neither is who typed it.
+        // The password is no longer needed.
         pam.end_conversation();
+        let desktop = match (session, &greeter) {
+            (Some(session), _) => Desktop::Session(session),
+            (None, Some(greeter)) => match ask_for_program(&greeter.borrow()) {
+                Ok(program) => Desktop::Program(program),
+                Err(e) => return self.fail(e),
+            },
+            (None, None) => return self.fail("nobody has said what to start".to_owned()),
+        };
+        // And neither is who typed it.
         drop(greeter);
 
         let running = running_session(&user);
-        self.tell(&FromWorker::Accepted { user: user.name.clone(), session: session.id.clone(), running });
+        let id = if let Desktop::Session(session) = &desktop { Some(session.id.clone()) } else { None };
+        self.tell(&FromWorker::Accepted { user: user.name.clone(), session: id, running });
         let vt = loop {
             match self.wait(None)? {
                 Wake::Daemon(ToWorker::OpenSession { vt }) => break vt,
@@ -153,7 +169,7 @@ impl Worker {
             Ok(vt) => vt,
             Err(e) => return self.fail(format!("preparing VT {vt}: {e}")),
         };
-        let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: Some(session.id.name()) };
+        let seat = Seat { vt: &vt, kind: "wayland", class: Some("user"), desktop: desktop.name() };
         if let Err(e) = open_session(&mut pam, &user, &seat) {
             ownership::give_back(&vt);
             return self.fail(e);
@@ -166,9 +182,9 @@ impl Worker {
         }
 
         let started = SystemTime::now();
-        let how = match start_session(&session, login, &user, &mut pam, &vt) {
+        let how = match start_session(&desktop, login, &user, &mut pam, &vt) {
             Ok(mut child) => {
-                log!("{} runs as process {} on VT {}", session.id, child.id(), vt.number());
+                log!("{} runs as process {} on VT {}", desktop.described(), child.id(), vt.number());
                 process::release_memory();
                 self.wait_for_end(&mut child, Some(&vt))?
             }
@@ -210,6 +226,12 @@ impl Worker {
 
         let mut command = match kind {
             GreeterKind::Graphical => Command::new(neighbour(GRAPHICAL_GREETER)?),
+            GreeterKind::DefaultTheme => {
+                let mut command = Command::new(neighbour(GRAPHICAL_GREETER)?);
+                command.arg(DEFAULT_THEME);
+                command
+            }
+            GreeterKind::Foreign => Command::new(neighbour(FOREIGN_GREETER)?),
             GreeterKind::Text => {
                 let mut command = Command::new(process::THIS_PROGRAM);
                 command.arg0("mrrpd").arg("text-greeter");
@@ -220,6 +242,10 @@ impl Worker {
         set_environment(&mut command, &mut pam, &user, None);
         // There is no other way to the devices, and no need to look for one.
         command.env("LIBSEAT_BACKEND", "logind");
+        if kind == GreeterKind::Foreign {
+            // It may be one for a terminal.
+            command.env("TERM", "linux");
+        }
         process::pass_socket(&mut command, socket)?;
         let setup = Setup { user: &user, allow_root: false, terminal: &vt, log_name: GREETER_LOG, output_too: false };
         let how = match process::spawn_as(command, setup) {
@@ -382,20 +408,59 @@ impl From<pam::Error> for Refusal {
     }
 }
 
-/// Looks up what to start: never what the greeter says, only what the file
-/// of that name says.
-fn find_session(id: Option<&SessionId>) -> Result<Session, String> {
-    if let Some(id) = id {
-        if id.kind() == Kind::X11 {
-            return Err(format!("{id} is an X11 session, and Mrrp cannot start these yet"));
+/// What a login leads to.
+enum Desktop {
+    Session(Session),
+    /// What a login screen has asked for that Mrrp has not written.
+    Program(Program),
+}
+
+impl Desktop {
+    /// For `XDG_SESSION_DESKTOP`.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Session(session) => Some(session.id.name()),
+            Self::Program(program) => program.variable("XDG_SESSION_DESKTOP"),
         }
-        return session::find(id).map_err(|e| format!("the session {id} cannot be started: {e}"));
     }
-    // Nobody has chosen one, so the first that the login screen would offer.
-    let (config, _) = Config::load();
-    let (sessions, _) = session::installed(&Locale::system());
-    let session = sessions.into_iter().find(|session| config.sessions.includes(session));
-    session.ok_or_else(|| "no session is installed".to_owned())
+
+    fn described(&self) -> String {
+        match self {
+            Self::Session(session) => session.id.to_string(),
+            Self::Program(program) => format!("{:?}", program.command),
+        }
+    }
+}
+
+/// Looks up what to start: never what Mrrp's own greeter says, only what the
+/// file of that name says. None if the greeter has the last word.
+fn find_session(wanted: &Wanted) -> Result<Option<Session>, String> {
+    match wanted {
+        Wanted::Program => Ok(None),
+        Wanted::This(id) if id.kind() == Kind::X11 => {
+            Err(format!("{id} is an X11 session, and Mrrp cannot start these yet"))
+        }
+        Wanted::This(id) => session::find(id).map(Some).map_err(|e| format!("the session {id} cannot be started: {e}")),
+        // Nobody has chosen one, so the first that the login screen would offer.
+        Wanted::Any => {
+            let (config, _) = Config::load();
+            let (sessions, _) = session::installed(&Locale::system());
+            let session = sessions.into_iter().find(|session| config.sessions.includes(session));
+            session.map(Some).ok_or_else(|| "no session is installed".to_owned())
+        }
+    }
+}
+
+/// The password is right, so somebody decides now what it is for. The daemon
+/// kills this process if nobody does.
+fn ask_for_program(greeter: &Channel<Prompt, Answer>) -> Result<Program, String> {
+    let answer = greeter.send(&Prompt::Program).and_then(|()| greeter.receive());
+    let Ok(Some((Answer(text), _))) = answer else { process::exit_now(0) };
+    let program = Program::from_text(&text.into_inner()).ok_or("the login screen has named no program")?;
+    match program.variable("XDG_SESSION_TYPE") {
+        None | Some("" | "wayland") => Ok(program),
+        Some(kind) => Err(format!("Mrrp starts only Wayland sessions, and not yet one of the type {kind}")),
+    }
 }
 
 /// Asks for the password and checks the account. Returns who logged in,
@@ -525,7 +590,7 @@ fn open_session(pam: &mut Transaction, user: &User, seat: &Seat<'_>) -> Result<(
 
 /// Starts the session by way of `mrrp-exec`, which runs as the user and
 /// reads what only they may read.
-fn start_session(session: &Session, login: &Login, user: &User, pam: &mut Transaction, vt: &Vt) -> io::Result<Child> {
+fn start_session(desktop: &Desktop, login: &Login, user: &User, pam: &mut Transaction, vt: &Vt) -> io::Result<Child> {
     let mut command = Command::new(neighbour(LAUNCHER)?);
     match login.environment {
         Environment::LoginShell => {}
@@ -533,15 +598,18 @@ fn start_session(session: &Session, login: &Login, user: &User, pam: &mut Transa
         Environment::Clean => drop(command.arg("session")),
     }
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    set_environment(&mut command, pam, user, Some(session));
-    command.env(session::VARIABLE, session.id.as_str());
+    set_environment(&mut command, pam, user, Some(desktop));
+    match desktop {
+        Desktop::Session(session) => command.env(session::VARIABLE, session.id.as_str()),
+        Desktop::Program(program) => command.env(session::COMMAND_VARIABLE, &program.command),
+    };
     let allow_root = login.allow_root;
     process::spawn_as(command, Setup { user, allow_root, terminal: vt, log_name: SESSION_LOG, output_too: true })
 }
 
 /// The environment of a session is built from nothing: the daemon's own
 /// does not belong in it.
-fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, session: Option<&Session>) {
+fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, desktop: Option<&Desktop>) {
     let mut variables: BTreeMap<OsString, OsString> = BTreeMap::new();
     let mut set = |name: &str, value: &OsStr| variables.insert(name.into(), value.into());
     set("HOME", user.home.as_os_str());
@@ -549,12 +617,18 @@ fn set_environment(command: &mut Command, pam: &mut Transaction, user: &User, se
     set("LOGNAME", user.name.as_ref());
     set("SHELL", user.shell.as_os_str());
     set("PATH", DEFAULT_PATH.as_ref());
-    if let Some(session) = session {
-        set("DESKTOP_SESSION", session.id.name().as_ref());
-        // Semicolons in the file, colons here.
-        if !session.desktop_names.is_empty() {
-            set("XDG_CURRENT_DESKTOP", session.desktop_names.join(":").as_ref());
+    match desktop {
+        Some(Desktop::Session(session)) => {
+            set("DESKTOP_SESSION", session.id.name().as_ref());
+            // Semicolons in the file, colons here.
+            if !session.desktop_names.is_empty() {
+                set("XDG_CURRENT_DESKTOP", session.desktop_names.join(":").as_ref());
+            }
         }
+        Some(Desktop::Program(program)) => {
+            program.variables.iter().for_each(|(name, value)| drop(set(name, value.as_ref())));
+        }
+        None => {}
     }
     // Last, so that `pam_env` has the final say.
     variables.extend(pam.variables());
@@ -586,8 +660,9 @@ fn prepare_greeter_vt(number: u32, kind: GreeterKind) -> io::Result<Vt> {
     let vt = Vt::open(number)?;
     match kind {
         // Nothing on it that could flash up.
-        GreeterKind::Graphical => vt.blank()?,
-        GreeterKind::Text => ownership::give_back(&vt),
+        GreeterKind::Graphical | GreeterKind::DefaultTheme => vt.blank()?,
+        // It may run in the terminal. One that draws takes the VT by itself.
+        GreeterKind::Text | GreeterKind::Foreign => ownership::give_back(&vt),
     }
     Ok(vt)
 }

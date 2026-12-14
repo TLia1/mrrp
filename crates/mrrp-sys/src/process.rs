@@ -123,6 +123,18 @@ pub fn reset_signals(command: &mut Command) {
     unsafe { command.pre_exec(signals::reset) };
 }
 
+/// Kills the program when this process ends, however that comes about.
+pub fn end_together(command: &mut Command) {
+    let parent = rustix::process::getpid();
+    let tie = move || {
+        rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+        // It may have ended just now.
+        if rustix::process::getppid() == Some(parent) { Ok(()) } else { Err(Errno::SRCH.into()) }
+    };
+    // SAFETY: the closure makes two system calls and allocates nothing.
+    unsafe { command.pre_exec(tie) };
+}
+
 /// Gives this process the groups that the user database lists for `user`.
 /// PAM modules may add more afterwards.
 pub fn take_groups(user: &User) -> io::Result<()> {

@@ -118,19 +118,37 @@ impl fmt::Display for Plain<'_> {
     }
 }
 
-/// The session, from its `.desktop` file. Its program is found through the
+/// The session, from its `.desktop` file, or the command that a login screen
+/// has named that Mrrp has not written. Its program is found through the
 /// `PATH` that the user has set.
 fn session_command() -> Result<Command, String> {
+    let mut command = match std::env::var_os(session::COMMAND_VARIABLE) {
+        Some(text) => through_exec(text),
+        None => installed_session()?,
+    };
+    // What the shells on the way have left: a terminal on the desktop should
+    // not look as if it ran inside of two others.
+    for name in [session::VARIABLE, session::COMMAND_VARIABLE, "SHLVL", "OLDPWD", "_"] {
+        command.env_remove(name);
+    }
+    Ok(command)
+}
+
+/// As greetd does it, so that its greeters may write the same.
+fn through_exec(text: OsString) -> Command {
+    let mut line = OsString::from("exec ");
+    line.push(text);
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(line);
+    command
+}
+
+fn installed_session() -> Result<Command, String> {
     let id = std::env::var(session::VARIABLE).map_err(|_| format!("{} is not set", session::VARIABLE))?;
     let id = SessionId::try_from(id).map_err(|e| e.to_string())?;
     let session = session::find(&id).map_err(|e| format!("{id}: {e}"))?;
     let mut command = Command::new(session.program);
-    command.args(session.args).env_remove(session::VARIABLE);
-    // What the shells on the way have left: a terminal on the desktop should
-    // not look as if it ran inside of two others.
-    for name in ["SHLVL", "OLDPWD", "_"] {
-        command.env_remove(name);
-    }
+    command.args(session.args);
     Ok(command)
 }
 
@@ -170,6 +188,12 @@ mod tests {
     fn sh_gets_everything_as_arguments() {
         let command = through_sh(Path::new("/a b/mrrp-exec"), &["shell".into(), "/usr/bin/fish".into()]);
         assert_eq!(words(&command), ["-c", READ_PROFILE, "/a b/mrrp-exec", "shell", "/usr/bin/fish"]);
+    }
+
+    #[test]
+    fn a_command_is_one_for_sh() {
+        let output = through_exec("printf %s\\\\n 'a b' c".into()).output().unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "a b\nc\n");
     }
 
     #[test]

@@ -9,14 +9,15 @@
 version = 1                    # the format of this file
 
 [greeter]
-theme = "default"              # a folder in /etc/mrrp/themes or /usr/share/mrrp/themes
-renderer = "auto"              # auto (what the theme asks for) | cpu | gpu
+theme = "default"              # a folder in /etc/mrrp/themes or /usr/share/mrrp/themes;
+                               #   `mrrp theme list` shows them
+renderer = "auto"              # auto (what the theme asks for) | cpu; gpu is not there yet
 power = ["suspend", "restart", "power-off"]   # offered before login, also "hibernate"; [] hides them
 idle_exit = 30                 # seconds before an unused login screen goes away
                                #   while someone is logged in
 # command = ["cage", "-s", "--", "my-greeter"]   # a greetd greeter instead of a theme
 
-[theme_options]                # whatever the theme declares
+[theme_options]                # whatever the theme declares: see `mrrp theme options`
 # accent = "#cba6f7"
 # wallpaper = "wallpaper.png"  # relative to the theme, or an absolute path
 
