@@ -1,5 +1,5 @@
 //! Pictures, made ready for a monitor: Slint's CPU renderer scales without
-//! smoothing (docs/DESIGN.md, "Images and fonts").
+//! smoothing (docs/design/rendering.md, "Images and fonts").
 //!
 //! That is done once for each size, and the result is kept in a folder.
 

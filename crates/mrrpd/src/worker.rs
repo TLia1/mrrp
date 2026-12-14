@@ -1,6 +1,6 @@
 //! `mrrpd worker`: one PAM transaction, one logind session, and the first
 //! process in it. The order of the steps matters and is explained in
-//! docs/DESIGN.md, "The session worker".
+//! docs/design/sessions.md, "The session worker".
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

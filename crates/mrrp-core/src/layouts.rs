@@ -3,8 +3,8 @@
 
 use std::fs;
 
-use mrrp_core::config::Layouts;
-use mrrp_core::etc;
+use crate::config::Layouts;
+use crate::etc;
 
 const CONSOLE_FILE: &str = "/etc/vconsole.conf";
 

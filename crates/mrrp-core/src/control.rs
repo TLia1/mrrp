@@ -1,5 +1,5 @@
 //! What the `mrrp` command asks the daemon, on a socket that everybody can
-//! connect to (docs/DESIGN.md, "Control socket").
+//! connect to (docs/design/state-and-control.md, "Control socket").
 //!
 //! One request, one answer, and the daemon hangs up. Both are encoded like
 //! every other message, see [`crate::message`]. After an update, a new `mrrp`

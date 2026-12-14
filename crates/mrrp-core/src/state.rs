@@ -1,5 +1,6 @@
-//! What Mrrp remembers from one login to the next (docs/DESIGN.md,
-//! "Persistence and control"). Only the daemon reads and writes the file.
+//! What Mrrp remembers from one login to the next
+//! (docs/design/state-and-control.md, "State"). Only the daemon reads and
+//! writes the file.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

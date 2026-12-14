@@ -1,5 +1,5 @@
 //! `[theme_options]`, and `[defaults]` in a theme's own file: values whose
-//! meaning only the theme knows (docs/DESIGN.md, "Options").
+//! meaning only the theme knows (docs/themes.md, "Options").
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -1,6 +1,7 @@
 //! Linux-PAM: the 13 functions Mrrp needs, and one type around them.
 //!
-//! Two rules from docs/DESIGN.md, "Authentication":
+//! Two rules from docs/design/authentication.md, "Three rules that are easy to
+//! get wrong":
 //!
 //! - To abandon a login, end the process. An error from the conversation
 //!   counts as a failed attempt in `pam_faillock`, and takes PAM's delay.

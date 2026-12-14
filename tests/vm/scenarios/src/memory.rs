@@ -13,7 +13,7 @@ use crate::picture::Monitor;
 use crate::seat::{LOGIN_VT, configure_desktop, main_process, parent, run, wait_for, workers};
 
 /// What belongs to a process alone and cannot be dropped, in kB
-/// (docs/DESIGN.md, "Budget").
+/// (docs/design/memory.md, "Budget").
 const DAEMON: u64 = 1024;
 const WORKER: u64 = 1536;
 const GREETER: u64 = 40_000;

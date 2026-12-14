@@ -1,5 +1,5 @@
 //! The sessions that are installed, from their `.desktop` files
-//! (docs/DESIGN.md, "Session files").
+//! (docs/design/sessions.md, "Session files").
 
 use std::collections::BTreeMap;
 use std::fmt;

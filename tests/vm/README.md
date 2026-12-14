@@ -1,14 +1,14 @@
 # The test VM
 
-`cargo xtask vm` and `cargo xtask test` boot this computer's own kernel and `/usr`, read-only, with the small `/etc` in this folder. Everything else in the VM is in its memory and gone afterwards. It has no network.
+`cargo xtask vm` and `cargo xtask test` boot this computer's own kernel and `/usr`, read-only, with the small `/etc` in this folder. Everything else in the VM is in its memory and gone afterwards. It has no network. [Testing](../../docs/development/testing.md) has the list of scenarios, and how QEMU is started.
 
 | Folder | What it is |
 | --- | --- |
 | `init/` | The VM's first process: mounts `/usr`, copies `/etc`, starts systemd |
-| `etc/` | The VM's `/etc`. `xtask` adds Mrrp's unit, PAM files and user from `packaging/`, and `ld.so.cache` and the font configuration from the host |
+| `etc/` | The VM's `/etc`. `xtask` adds Mrrp's unit, PAM files and user from the package, and `ld.so.cache` and the font configuration from the host |
 | `scenarios/` | The program that `cargo xtask test` runs in the VM |
 
-Inside the VM, `/share/bin` has the freshly built programs, and what is written to `/out` ends up in `target/vm/out` on the host. The VM's log is written there as `journal.log` when a root shell or a scenario ends.
+Inside the VM, `/share/bin` has the freshly built programs, `/share/package` has everything that `cargo xtask dist` would lay out for the package `mrrp`, and what is written to `/out` ends up in `target/vm/out` on the host. The VM's log is written there as `journal.log` when a root shell or a scenario ends.
 
 ## Logging in
 

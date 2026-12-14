@@ -1,4 +1,5 @@
-//! What Mrrp's processes say to each other (docs/DESIGN.md, "Messages").
+//! What Mrrp's processes say to each other (docs/design/architecture.md,
+//! "Messages").
 //!
 //! Each value is one datagram, encoded with `postcard`. The daemon is in the
 //! middle of two conversations, and a third goes past it: a password

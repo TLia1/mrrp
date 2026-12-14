@@ -1,3 +1,3 @@
 [alias]
-# cargo xtask vm | test | lint | deps  (see xtask/src/main.rs)
+# cargo xtask vm | test | lint | deps | dist  (see xtask/src/main.rs)
 xtask = "run --quiet --package xtask --"

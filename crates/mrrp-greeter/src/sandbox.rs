@@ -1,5 +1,5 @@
-//! What the login screen gives up before it loads a theme (docs/DESIGN.md,
-//! "The greeter's sandbox").
+//! What the login screen gives up before it loads a theme
+//! (docs/design/security.md, "The greeter's sandbox").
 //!
 //! A theme is no program, but Slint, the fonts and the decoders of pictures
 //! are a lot of code, and they read what others have made.

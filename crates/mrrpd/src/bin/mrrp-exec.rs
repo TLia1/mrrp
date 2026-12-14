@@ -1,5 +1,5 @@
 //! Builds the user's login environment, then becomes the session
-//! (docs/DESIGN.md, "The session's environment").
+//! (docs/design/sessions.md, "The session's environment").
 //!
 //! It runs as the user, up to three times in the same process:
 //!

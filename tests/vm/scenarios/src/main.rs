@@ -24,6 +24,7 @@ mod logout;
 mod lost_switch;
 mod memory;
 mod no_picture;
+mod package;
 mod picture;
 mod plymouth;
 mod root;
@@ -57,6 +58,7 @@ fn main() -> ExitCode {
 fn run(name: &str) -> Result<()> {
     match name {
         "lost-switch" => lost_switch::run(),
+        "package" => package::run(),
         "login" => login::run(),
         "shells" => shells::run(),
         "choose-session" => choose_session::run(),

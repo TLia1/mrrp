@@ -1,4 +1,4 @@
-//! `mrrp import-sddm` (docs/DESIGN.md, "Coming from SDDM").
+//! `mrrp import-sddm` (docs/configuration.md, "Coming from SDDM").
 //!
 //! The result has only what differs from Mrrp's defaults, and says what it
 //! has left out. It is printed and never written: whoever runs it decides.

@@ -43,7 +43,7 @@ unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
-# Every `unsafe` block carries a `// SAFETY:` comment (DESIGN.md, Repository layout).
+# Every `unsafe` block carries a `// SAFETY:` comment (docs/development/README.md, Build rules).
 undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "warn"
 

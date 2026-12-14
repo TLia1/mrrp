@@ -1,6 +1,6 @@
 //! How the daemon and its workers own a VT on which nobody may see a text
 //! console: the login screen's while there is none, and a session's before
-//! and after its compositor has it (docs/DESIGN.md, "The handoff").
+//! and after its compositor has it (docs/design/handoff.md, "Rules").
 
 use std::ffi::c_int;
 use std::io;

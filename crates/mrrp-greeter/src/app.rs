@@ -1,6 +1,5 @@
 //! The greeter's one thread: it sleeps until a key, a device, a screen, the
-//! daemon or the worker wakes it (docs/DESIGN.md, "Input and the event
-//! loop").
+//! daemon or the worker wakes it (docs/design/input.md).
 
 use std::cell::RefCell;
 use std::io;
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use libseat::SeatEvent;
 use mrrp_core::config::{self, Config, Numlock, Options, Problem, Severity};
+use mrrp_core::layouts::Names;
 use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter};
 use mrrp_core::seat::CARD_WAIT;
 use mrrp_core::session::Locale;
@@ -26,7 +26,6 @@ use crate::cards::{self, Watch};
 use crate::cover::Cover;
 use crate::input::{Happening, Input};
 use crate::keyboard::Keyboard;
-use crate::layouts::Names;
 use crate::login::{Login, Step};
 use crate::screens::{Drawn, Screens};
 use crate::seat::Seat;

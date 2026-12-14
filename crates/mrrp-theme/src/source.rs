@@ -1,5 +1,5 @@
-//! A theme on the disk, and how Slint's compiler gets to it (docs/DESIGN.md,
-//! "Loading a theme").
+//! A theme on the disk, and how Slint's compiler gets to it
+//! (docs/design/rendering.md, "Loading a theme").
 
 use std::collections::HashMap;
 use std::fs;

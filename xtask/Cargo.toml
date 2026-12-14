@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-description = "Run Mrrp in a virtual machine and check the code: cargo xtask vm | test | golden | lint | deps"
+description = "Run Mrrp in a virtual machine and check the code: cargo xtask vm | test | golden | lint | deps | dist"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

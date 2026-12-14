@@ -1,4 +1,4 @@
-//! `mrrp.toml` (docs/DESIGN.md, "Configuration system").
+//! `mrrp.toml` (docs/configuration.md).
 //!
 //! Every setting has a default that is built in, and a file only changes
 //! what it names. Whatever is wrong with a file is reported with its line

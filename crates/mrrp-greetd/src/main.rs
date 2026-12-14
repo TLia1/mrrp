@@ -1,5 +1,5 @@
 //! Runs a greeter written for greetd, and translates what it says
-//! (docs/DESIGN.md, "Other greeter programs").
+//! (docs/other-greeters.md).
 //!
 //! The daemon starts it in place of `mrrp-greeter` if `mrrp.toml` has a
 //! `greeter.command`. It owns the socket in `GREETD_SOCK`.

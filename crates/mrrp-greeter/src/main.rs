@@ -1,4 +1,4 @@
-//! The graphical login screen (docs/DESIGN.md, "Rendering stack").
+//! The graphical login screen (docs/design/rendering.md).
 //!
 //! An unprivileged program that the daemon starts on the login VT. It draws
 //! the theme, and passes what is typed on to the worker that asks for it.
@@ -14,7 +14,6 @@ mod cursor;
 mod display;
 mod input;
 mod keyboard;
-mod layouts;
 mod login;
 mod output;
 mod pixels;

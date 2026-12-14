@@ -1,9 +1,9 @@
 //! Virtual terminals: who draws, who is asked before a switch, and which
 //! one is in front.
 //!
-//! The rules these functions are used by are in docs/DESIGN.md, "The
-//! handoff". The one to keep in mind here: setting the switching mode of a
-//! VT silently cancels a switch away from it that is waiting for an answer.
+//! The rules these functions are used by are in docs/design/handoff.md,
+//! "Rules". The one to keep in mind here: setting the switching mode of a VT
+//! silently cancels a switch away from it that is waiting for an answer.
 
 use std::ffi::{c_int, c_ulong};
 use std::fmt;

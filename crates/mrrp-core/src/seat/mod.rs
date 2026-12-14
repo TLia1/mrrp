@@ -1,5 +1,5 @@
 //! The daemon's decisions, all in one place: events go in, actions come out
-//! (docs/DESIGN.md, "The seat is a state machine").
+//! (docs/design/architecture.md, "The seat is a state machine").
 //!
 //! Nothing here opens a file, asks the system or looks at the clock, so
 //! `tests` can play every order of events there is. `mrrpd` tells a [`Seat`]

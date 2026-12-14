@@ -1,0 +1,23 @@
+# The user, the folder for pictures and the unit are the business of systemd's
+# own hooks.
+
+post_install() {
+  # Otherwise the first login screen would have to look at every font. There
+  # is a hook for that too, but it waits for a package with fonts.
+  fc-cache --system-only
+
+  cat <<'END'
+==> Mrrp does not start by itself. This says whether the computer has all that
+    it needs, and how it takes the place of another display manager:
+      mrrp doctor
+END
+}
+
+post_upgrade() {
+  if systemctl --quiet is-active mrrp.service; then
+    cat <<'END'
+==> The Mrrp that runs is still the old one. Sessions go on if you restart it:
+      systemctl restart mrrp.service
+END
+  fi
+}

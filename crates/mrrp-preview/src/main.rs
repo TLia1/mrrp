@@ -1,5 +1,5 @@
 //! Shows a theme in a desktop window, or writes a picture of it to a file
-//! (docs/DESIGN.md, "Previewing").
+//! (docs/themes.md, "Previewing").
 //!
 //! It is drawn by the login screen's own code into monitors that exist only
 //! here, so a theme looks the same at every size and scale, whatever the

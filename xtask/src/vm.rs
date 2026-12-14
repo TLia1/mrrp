@@ -1,5 +1,5 @@
-//! The test VM (docs/DESIGN.md, "The test VM"): this computer's kernel and
-//! `/usr`, read-only, with the `/etc` from `tests/vm/etc`.
+//! The test VM (docs/development/testing.md, "The test VM"): this computer's
+//! kernel and `/usr`, read-only, with the `/etc` from `tests/vm/etc`.
 //!
 //! The VM gets three folders: `usr`, `share` (its `/etc` and the freshly
 //! built programs), and `out`, the only one it can write to.
@@ -7,15 +7,16 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::IsTerminal;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::cpio::Cpio;
+use crate::dist::MRRP;
 use crate::kernel::Kernel;
-use crate::{VmArgs, cargo, root, target_dir};
+use crate::{VmArgs, cargo, copy_tree, root, target_dir};
 
 /// The init is static, so it is built for a named target: otherwise
 /// cargo would link build scripts and procedural macros the same way.
@@ -199,26 +200,25 @@ fn device(cmd: &mut Command, device: &str) {
     cmd.arg("-device").arg(format!("{device},bus={port},x-pcie-pm-no-soft-reset=on"));
 }
 
-/// What the package installs, and where it goes in the VM: `/usr` is the
-/// host's, but all of these have a place in `/etc` too.
-const PACKAGING: &[(&str, &str)] = &[
-    ("mrrp.service", "systemd/system/mrrp.service"),
-    ("pam.d/mrrp", "pam.d/mrrp"),
-    ("pam.d/mrrp-greeter", "pam.d/mrrp-greeter"),
-    ("pam.d/mrrp-autologin", "pam.d/mrrp-autologin"),
-    ("sysusers.d/mrrp.conf", "sysusers.d/mrrp.conf"),
-    ("tmpfiles.d/mrrp.conf", "tmpfiles.d/mrrp.conf"),
-];
+/// Where a file of the package goes in the VM's `/etc`. `/usr` is the host's,
+/// but what systemd and PAM read has a place in both.
+fn place_in_etc(installed: &str) -> Option<&str> {
+    installed.strip_prefix("etc/").or_else(|| installed.strip_prefix("usr/lib/").filter(|to| !to.starts_with("mrrp/")))
+}
 
-/// `share/etc`, the skeleton with the package's files and what must fit the
-/// host's `/usr`, and `share/bin`, the programs under test.
+/// `share/package`, what the package installs, `share/etc`, the skeleton with
+/// some of that and with what must fit the host's `/usr`, and `share/bin`, the
+/// programs under test.
 fn lay_out_share(share: &Path) -> Result<()> {
+    let package = share.join("package");
+    MRRP.lay_out(&package)?;
     let etc = share.join("etc");
     copy_tree(&root().join("tests/vm/etc"), &etc)?;
-    for (from, to) in PACKAGING {
-        let (from, to) = (root().join("packaging").join(from), etc.join(to));
+    for (_, installed) in MRRP.files {
+        let Some(to) = place_in_etc(installed) else { continue };
+        let to = etc.join(to);
         fs::create_dir_all(to.parent().expect("a file in /etc"))?;
-        fs::copy(&from, to).with_context(|| format!("copying {}", from.display()))?;
+        fs::copy(package.join(installed), to).with_context(|| format!("copying {installed}"))?;
     }
     fs::create_dir_all(etc.join("mrrp"))?;
     copy_tree(&root().join("themes"), &etc.join("mrrp/themes"))?;
@@ -236,11 +236,8 @@ fn lay_out_share(share: &Path) -> Result<()> {
 
     let bin = share.join("bin");
     fs::create_dir(&bin)?;
-    // As it is installed: optimised, and with panic = "abort".
-    let packages = ["mrrpd", "mrrp-greeter", "mrrp-greetd", "mrrp-cli"].map(|package| ["--package", package]);
-    cargo(&[&["build", "--quiet", "--release"], packages.as_flattened()].concat())?;
-    for program in ["mrrpd", "mrrp-exec", "mrrp-greeter", "mrrp-greetd", "mrrp"] {
-        fs::copy(target_dir().join("release").join(program), bin.join(program))
+    for (program, folder) in MRRP.programs {
+        fs::copy(package.join(folder).join(program), bin.join(program))
             .with_context(|| format!("copying {program}"))?;
     }
     cargo(&["build", "--quiet", "--package", "mrrp-scenarios"])?;
@@ -273,23 +270,6 @@ fn initramfs(init: &Path, modules: &[Vec<u8>]) -> Result<Vec<u8>> {
         cpio = cpio.file(&format!("modules/{i:02}.ko"), 0o644, module);
     }
     Ok(cpio.finish())
-}
-
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
-    for entry in fs::read_dir(from).with_context(|| format!("listing {}", from.display()))? {
-        let entry = entry?;
-        let (path, to) = (entry.path(), to.join(entry.file_name()));
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            copy_tree(&path, &to)?;
-        } else if kind.is_symlink() {
-            symlink(fs::read_link(&path)?, &to)?;
-        } else {
-            fs::copy(&path, &to).with_context(|| format!("copying {}", path.display()))?;
-        }
-    }
-    Ok(())
 }
 
 fn kvm_available() -> bool {

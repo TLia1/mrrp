@@ -1,4 +1,5 @@
-//! What is on the screen, moment by moment (docs/DESIGN.md, "Seeing a gap").
+//! What is on the screen, moment by moment (docs/development/testing.md,
+//! "Seeing a gap").
 //!
 //! A gap of 10 ms is visible to the eye and invisible to a screenshot. A
 //! thread therefore asks the kernel all the time which picture it shows, and

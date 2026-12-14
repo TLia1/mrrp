@@ -1,5 +1,5 @@
 //! The daemon, and with `worker` or `text-greeter` the programs it starts
-//! (docs/DESIGN.md, "Processes").
+//! (docs/design/architecture.md, "Processes").
 
 #![forbid(unsafe_code)]
 

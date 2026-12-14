@@ -14,6 +14,7 @@ use crate::vm::{Screen, Vm, tail};
 /// What `tests/vm/scenarios` knows how to run.
 pub const ALL: &[&str] = &[
     "lost-switch",
+    "package",
     "login",
     "shells",
     "choose-session",

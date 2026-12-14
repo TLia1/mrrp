@@ -1,17 +1,14 @@
-//! Which graphics cards there are, and which of them to use (docs/DESIGN.md,
-//! "Finding the screens").
+//! Which graphics cards there are, and which of them to use
+//! (docs/design/rendering.md, "Finding the screens").
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 
+use mrrp_core::cards::{BOOT_MARKS, STAND_INS};
 use udev::{Device, Enumerator, EventType, MonitorBuilder, MonitorSocket};
 
 const SUBSYSTEM: &str = "drm";
-
-/// The kernel's drivers for a picture that the firmware has set up. They
-/// vanish when the real one loads.
-const STAND_INS: [&str; 4] = ["simple-framebuffer", "efi-framebuffer", "vesa-framebuffer", "of-display"];
 
 /// A graphics card that udev knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,9 +39,8 @@ fn describe(device: &Device) -> Option<Found> {
     let driver = parent.as_ref().and_then(Device::driver).unwrap_or_default();
     let stand_in = STAND_INS.iter().any(|name| driver == *name);
     // The mark can be further up, as for virtio.
-    let marks = |device: &Device| {
-        ["boot_display", "boot_vga"].iter().any(|name| device.attribute_value(name).is_some_and(|value| value == "1"))
-    };
+    let marks =
+        |device: &Device| BOOT_MARKS.iter().any(|name| device.attribute_value(name).is_some_and(|value| value == "1"));
     let boot = marks(device) || std::iter::successors(parent, Device::parent).any(|device| marks(&device));
     Some(Found { node, stand_in, boot })
 }

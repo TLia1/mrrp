@@ -1,5 +1,5 @@
 //! `cargo xtask golden`: pictures of the bundled themes, compared with those
-//! in `tests/golden` (docs/DESIGN.md, "Testing strategy").
+//! in `tests/golden` (docs/development/testing.md).
 //!
 //! Only the font that is part of Mrrp is used, so they are the same on every
 //! computer.

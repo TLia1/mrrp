@@ -1,5 +1,5 @@
 //! All monitors together: which there are, which has the login form, and
-//! where the pointer is (docs/DESIGN.md, "Finding the screens").
+//! where the pointer is (docs/design/rendering.md, "Finding the screens").
 
 use std::io;
 use std::os::fd::AsFd;

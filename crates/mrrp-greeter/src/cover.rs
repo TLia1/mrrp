@@ -1,5 +1,6 @@
 //! Watches for the first picture of a session that is starting: from then on
-//! nobody needs the login screen's last one (docs/DESIGN.md, "The handoff").
+//! nobody needs the login screen's last one (docs/design/handoff.md,
+//! "Sequence").
 
 use std::collections::BTreeSet;
 use std::io;

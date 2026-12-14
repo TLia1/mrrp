@@ -1,5 +1,5 @@
 //! The picture in ordinary memory, and what is copied from it to the screen
-//! (docs/DESIGN.md, "Drawing a frame").
+//! (docs/design/rendering.md, "Drawing a frame").
 
 use slint::platform::software_renderer::{PremultipliedRgbaColor, TargetPixel};
 

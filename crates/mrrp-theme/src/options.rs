@@ -1,5 +1,5 @@
 //! A theme's options: the `in` and `in-out` properties of its `Greeter`
-//! (docs/DESIGN.md, "Options"). The compiled theme says which there are and
+//! (docs/themes.md, "Options"). The compiled theme says which there are and
 //! what they can be, so there is no second list of them.
 
 use std::path::Path;

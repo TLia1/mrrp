@@ -1,17 +1,16 @@
 //! From keys to text: the layout, dead keys and Compose, held keys, and the
-//! lights of the locks (docs/DESIGN.md, "Input and the event loop").
+//! lights of the locks (docs/design/input.md, "Keyboard").
 
 use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
 use input::Led;
 use mrrp_core::config::Repeat;
+use mrrp_core::layouts::Names;
 use mrrp_sys::log;
 use slint::SharedString;
 use slint::platform::Key;
 use xkbcommon::xkb::{self, KeyDirection, Keycode, Keysym, compose};
-
-use crate::layouts::Names;
 
 /// XKB counts keys as X11 does, which starts 8 later than the kernel.
 const OFFSET: u32 = 8;

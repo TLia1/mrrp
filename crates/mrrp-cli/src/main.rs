@@ -1,9 +1,10 @@
 //! The `mrrp` command. More of it comes with the milestones that need it
-//! (docs/DESIGN.md, "Tooling").
+//! (docs/commands.md).
 
 #![forbid(unsafe_code)]
 
 mod control;
+mod doctor;
 mod log;
 mod sddm;
 mod theme;
@@ -28,6 +29,11 @@ enum Cli {
         /// [default: /etc/mrrp/mrrp.toml and /etc/mrrp/conf.d/*.toml].
         file: Option<PathBuf>,
     },
+    /// Look for anything on this computer that Mrrp needs and does not find.
+    ///
+    /// Changes nothing, and says what to do. Fails if something keeps somebody
+    /// from logging in, or the login screen from working.
+    Doctor,
     /// Show who is logged in on which VT, and the memory that Mrrp uses.
     ///
     /// A star marks the VT in front. Root sees every session, others their own.
@@ -60,6 +66,7 @@ fn main() -> ExitCode {
             problems.extend(theme::check(&config, &file));
             Ok(report(&problems))
         }
+        Cli::Doctor => Ok(doctor::run()),
         Cli::Status => succeed(control::tell(&Request::Status)),
         Cli::Switch { session } => succeed(control::tell(&Request::Switch(session))),
         Cli::Log => succeed(log::show()),
@@ -85,10 +92,16 @@ fn succeed(result: Result<String, String>) -> Result<(String, ExitCode), String>
 }
 
 fn report(problems: &[Problem]) -> (String, ExitCode) {
-    let mut text: String = problems.iter().map(|problem| problem.in_full() + "\n").collect();
+    let text: String = problems.iter().map(|problem| problem.in_full() + "\n").collect();
     let errors = problems.iter().filter(|problem| problem.severity == Severity::Error).count();
+    let (total, code) = total(errors, problems.len() - errors);
+    (text + &total, code)
+}
+
+/// The last line about what was found, and what the program ends with.
+fn total(errors: usize, warnings: usize) -> (String, ExitCode) {
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
-    text += &match (errors, problems.len() - errors) {
+    let text = match (errors, warnings) {
         (0, 0) => "No problems.\n".to_owned(),
         (0, warnings) => format!("{}.\n", count(warnings, "warning")),
         (errors, 0) => format!("{}.\n", count(errors, "error")),

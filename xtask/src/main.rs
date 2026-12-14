@@ -7,17 +7,21 @@
 //! cargo xtask golden [--update]
 //! cargo xtask lint
 //! cargo xtask deps
+//! cargo xtask dist
 //! ```
 
 #![forbid(unsafe_code)]
 
 mod cpio;
 mod deps;
+mod dist;
 mod golden;
 mod kernel;
 mod scenarios;
 mod vm;
 
+use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -54,6 +58,10 @@ enum Cli {
     Lint,
     /// Check that nothing but a short list of crates ends up in mrrpd.
     Deps,
+    /// Build what the packages install, and lay it out in target/dist.
+    ///
+    /// packaging/PKGBUILD makes packages of it.
+    Dist,
 }
 
 #[derive(Debug, Args)]
@@ -87,6 +95,7 @@ fn main() -> ExitCode {
         Cli::Golden { update } => golden::run(update),
         Cli::Lint => lint(),
         Cli::Deps => deps::check(),
+        Cli::Dist => dist::run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -129,6 +138,24 @@ fn cargo(args: &[&str]) -> Result<()> {
     let status = cargo_command(args).status().context("running cargo")?;
     if !status.success() {
         bail!("`cargo {}` failed ({status})", args.join(" "));
+    }
+    Ok(())
+}
+
+/// Copies a folder to one that is not there yet, with all that is in it.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("listing {}", from.display()))? {
+        let entry = entry?;
+        let (path, to) = (entry.path(), to.join(entry.file_name()));
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_tree(&path, &to)?;
+        } else if kind.is_symlink() {
+            symlink(fs::read_link(&path)?, &to)?;
+        } else {
+            fs::copy(&path, &to).with_context(|| format!("copying {}", path.display()))?;
+        }
     }
     Ok(())
 }

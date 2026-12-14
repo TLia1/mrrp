@@ -1,7 +1,7 @@
-//! A VT's owner resets its mode while a switch away from it is waiting for
-//! an answer, as an X server does when it shuts down. The kernel then
-//! forgets the switch, and whoever waits for it waits forever. That is how
-//! SDDM got stuck on a black screen (docs/DESIGN.md, "Why logins can go black").
+//! A VT's owner resets its mode while a switch away from it is waiting for an
+//! answer, as an X server does when it shuts down. The kernel then forgets the
+//! switch, and whoever waits for it waits forever. That is how SDDM got stuck
+//! on a black screen (docs/design/handoff.md, "Why logins can go black").
 //!
 //! The kernel's side is checked first, so that a pass cannot come from a VM
 //! in which switches are simply never lost.

@@ -1,5 +1,5 @@
 //! Keyboards, mice, touchpads and touchscreens: from libinput's events to
-//! what they mean here (docs/DESIGN.md, "Input and the event loop").
+//! what they mean here (docs/design/input.md).
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};

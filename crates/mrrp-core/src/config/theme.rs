@@ -1,5 +1,5 @@
 //! `theme.toml`, the part of a theme that is no Slint code, and where themes
-//! are (docs/DESIGN.md, "Theme folder").
+//! are (docs/themes.md, "Theme folder").
 
 use std::collections::BTreeMap;
 use std::fs;

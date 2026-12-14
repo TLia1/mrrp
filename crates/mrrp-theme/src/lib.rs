@@ -1,5 +1,4 @@
-//! Loads a theme and shows Mrrp's state in it (docs/DESIGN.md, "Theme
-//! engine").
+//! Loads a theme and shows Mrrp's state in it (docs/themes.md).
 //!
 //! The login screen, `mrrp-preview` and `mrrp check` all do it with this, so
 //! they agree about what a theme is and what it looks like.
@@ -553,11 +552,11 @@ mod tests {
         assert_eq!(person.asked(), [Request::Power(PowerAction::Restart)]);
     }
 
-    /// Everything that is written in Slint in the design works as it is there.
+    /// Everything that is written in Slint in the theme guide works as it is there.
     #[test]
-    fn the_examples_in_the_design_are_real() {
-        let design = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/DESIGN.md")).unwrap();
-        let blocks = design.split("```slint\n").skip(1).map(|rest| rest.split("```").next().unwrap());
+    fn the_examples_in_the_guide_are_real() {
+        let guide = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/themes.md")).unwrap();
+        let blocks = guide.split("```slint\n").skip(1).map(|rest| rest.split("```").next().unwrap());
         let themes: Vec<&str> = blocks.filter(|block| block.contains("component Greeter")).collect();
         assert_eq!(themes.len(), 2);
         for (number, theme) in themes.into_iter().enumerate() {

@@ -1,5 +1,5 @@
-//! Pictures on monitors, through the kernel's mode setting (docs/DESIGN.md,
-//! "Rendering stack").
+//! Pictures on monitors, through the kernel's mode setting
+//! (docs/design/rendering.md).
 //!
 //! A [`Card`] is a graphics card, an [`Output`] one of its monitors with two
 //! buffers: one is on the screen, the next frame goes into the other.

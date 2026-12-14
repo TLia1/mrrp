@@ -1,6 +1,6 @@
-//! The users' pictures (docs/DESIGN.md, "Users"). They are opened before the
-//! sandbox closes and decoded in it, and both by a process that may do
-//! nothing that the user who has put the file there could wish for.
+//! The users' pictures (docs/design/sessions.md, "Users"). They are opened
+//! before the sandbox closes and decoded in it, and both by a process that may
+//! do nothing that the user who has put the file there could wish for.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
