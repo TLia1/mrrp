@@ -17,10 +17,12 @@ mod hundred_logins;
 mod inside;
 #[allow(unsafe_code)]
 mod keyboard;
+mod lasting;
 mod log_in_again;
 mod login;
 mod logout;
 mod lost_switch;
+mod memory;
 mod no_picture;
 mod picture;
 mod plymouth;
@@ -28,6 +30,7 @@ mod root;
 mod seat;
 mod shells;
 mod stall;
+mod switch_user;
 mod themes;
 mod wrong_password;
 
@@ -50,7 +53,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// `ALL` in `xtask/src/scenarios.rs` lists the same names.
+/// `ALL` and `MEMORY` in `xtask/src/scenarios.rs` list the same names.
 fn run(name: &str) -> Result<()> {
     match name {
         "lost-switch" => lost_switch::run(),
@@ -61,6 +64,7 @@ fn run(name: &str) -> Result<()> {
         "abandon" => abandon::run(),
         "exit-at-once" => exit_at_once::run(),
         "logout" => logout::run(),
+        "switch-user" => switch_user::run(),
         "log-in-again" => log_in_again::run(),
         "autologin" => autologin::run(),
         "broken-config" => broken_config::run(),
@@ -87,8 +91,14 @@ fn run(name: &str) -> Result<()> {
         "no-fonts" => themes::no_fonts(),
         "power" => themes::power(),
         "greeter-command" => foreign::run(),
+        "daemon-kill" => lasting::daemon_kill(),
+        "daemon-restart" => lasting::daemon_restart(),
+        "daemon-stop-start" => lasting::daemon_stop_start(),
+        "worker-kill" => lasting::worker_kill(),
         "stall" => stall::run(),
         "hundred-logins" => hundred_logins::run(),
+        "memory" => memory::budget(),
+        "memory-growth" => memory::growth(),
         // What the desktop starts in those that have one.
         inside::NAME => inside::run(),
         // And what `greeter-command` has for a login screen.

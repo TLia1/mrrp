@@ -38,14 +38,13 @@ pub fn run() -> Result<()> {
     ensure!(!console_text()?.contains("Not"), "a hidden session is offered:\n{}", console_text()?);
     println!("ok: Tab goes through the sessions that are offered");
 
-    let greeter = greeters()?;
     seat.keyboard.type_text(&format!("\n{PASSWORD}\n"))?;
     let session = wait_for_some("the user is logged in", user_session)?;
     session.expect(&[("Desktop", "probe")])?;
     ensure!(session.get("Name") == USER);
     println!("ok: Enter alone takes the user who is offered");
 
-    wait_for("the session counts as working", || Ok(greeters()? != greeter && fs::exists(STATE)?))?;
+    wait_for("the session counts as working", || Ok(greeters()?.is_empty() && fs::exists(STATE)?))?;
     let state = fs::read_to_string(STATE)?;
     ensure!(state.contains("last_user = \"tester\"") && state.contains("\"tester\" = \"probe\""), "it says:\n{state}");
     wait_for("the session is over", || Ok(user_session()?.is_none()))?;

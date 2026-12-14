@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Without this file, `runuser` fails before it starts anything. Unlike Arch's,
+# it opens no session: what it starts is meant to be outside of any.
+auth     sufficient pam_rootok.so
+session  required   pam_unix.so

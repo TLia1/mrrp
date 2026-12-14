@@ -10,27 +10,26 @@ use mrrp_sys::vt::{Display, Vt, switch_to};
 use crate::inside;
 use crate::keyboard::{M, SUPER};
 use crate::seat::{
-    LOGIN_VT, PATIENCE, Seat, Session, asks_for_name, configure_desktop, greeters, no_user_session, run as command,
+    LOGIN_VT, PATIENCE, Seat, Session, configure_desktop, greeters, has_login_screen, no_user_session, run as command,
     wait_for, workers,
 };
 
 pub fn run() -> Result<()> {
     configure_desktop()?;
     let seat = Seat::start()?;
-    let first_greeter = greeters()?;
 
-    let session = log_in_and_settle(&seat, &first_greeter)?;
-    let second_greeter = greeters()?;
+    let session = log_in_and_settle(&seat)?;
     let pressed = seat.keyboard.press(&[SUPER, M])?;
     seat.wait_for_front(LOGIN_VT)?;
-    println!("ok: the login screen came to the front {} ms after Super+M", pressed.elapsed().as_millis());
-    ensure!(asks_for_name()?, "it does not ask for a name");
-    ensure!(greeters()? == second_greeter, "it is not the one that was waiting");
+    println!("ok: the login screen's VT came to the front {} ms after Super+M", pressed.elapsed().as_millis());
+    wait_for("it asks for a name", has_login_screen)?;
+    println!("ok: it asks for a name {} ms after Super+M", pressed.elapsed().as_millis());
     all_is_closed(&session)?;
     println!("ok: the session is closed, and its VT is as it was");
 
-    let session = log_in_and_settle(&seat, &second_greeter)?;
+    let session = log_in_and_settle(&seat)?;
     switch_to(&Vt::console()?, LOGIN_VT, PATIENCE)?;
+    wait_for("there is a login screen where somebody looks for it", has_login_screen)?;
     command("loginctl", &["terminate-session", session.id()])?;
     all_is_closed(&session)?;
     ensure!(seat.active.get()? == LOGIN_VT, "a session in the background took the front with it");
@@ -41,18 +40,16 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Logs in and waits until the login screen has been replaced: from then on
-/// the session counts as working.
-pub fn log_in_and_settle(seat: &Seat, greeter: &[u32]) -> Result<Session> {
+/// Logs in and waits until the login screen is gone: from then on the session
+/// counts as working.
+pub fn log_in_and_settle(seat: &Seat) -> Result<Session> {
     let _ = fs::remove_file(inside::REPORT);
     let session = seat.log_in()?;
-    wait_for("the login screen is replaced", || {
-        let now = greeters()?;
-        Ok(now.len() == 1 && now != greeter && asks_for_name()?)
-    })?;
+    wait_for("the login screen is gone", || Ok(greeters()?.is_empty() && workers()?.len() == 1))?;
     Ok(session)
 }
 
+/// Only the login screen is left, with its worker.
 fn all_is_closed(session: &Session) -> Result<()> {
     wait_for("the session is closed", no_user_session)?;
     wait_for("its worker is gone", || Ok(workers()?.len() == 1))?;

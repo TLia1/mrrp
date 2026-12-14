@@ -23,11 +23,10 @@ pub fn run() -> Result<()> {
     let seat = graphical::start()?;
     let (mut times, mut darkness) = (Vec::new(), Vec::new());
     for login in 1..=LOGINS {
-        let greeter = graphical::greeter()?;
         let start = graphical::log_in_and_watch(&seat, &monitor).with_context(|| format!("login {login}"))?;
         times.push(start.elapsed());
         if login % LONG_ONE == 0 {
-            wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
+            wait_for("the login screen is gone", graphical::is_gone)?;
         }
         monitor.expect_no_gap(start).with_context(|| format!("login {login}"))?;
         let leaving = Instant::now();

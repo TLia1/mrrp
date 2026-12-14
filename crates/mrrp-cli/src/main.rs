@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+mod control;
+mod log;
 mod sddm;
 mod theme;
 
@@ -12,6 +14,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use mrrp_core::config::{Config, FOLDER, MAIN_FILE, Problem, Severity};
+use mrrp_core::control::Request;
 
 #[derive(Debug, Parser)]
 #[command(name = "mrrp", version, about = "Manages the Mrrp display manager")]
@@ -25,6 +28,23 @@ enum Cli {
         /// [default: /etc/mrrp/mrrp.toml and /etc/mrrp/conf.d/*.toml].
         file: Option<PathBuf>,
     },
+    /// Show who is logged in on which VT, and the memory that Mrrp uses.
+    ///
+    /// A star marks the VT in front. Root sees every session, others their own.
+    Status,
+    /// Bring the login screen to the front, for somebody else to log in.
+    ///
+    /// The session that is in front goes on. Only its user and root may do this.
+    Switch {
+        /// Go to this session instead, by the name that logind has for it: see `mrrp status`
+        session: Option<String>,
+    },
+    /// Show the last login as a timeline, and what the session has written.
+    Log,
+    /// Read the configuration again, as `systemctl reload mrrp` does.
+    Reload,
+    /// Begin anew with the login screen, for example if a theme does not work.
+    RestartGreeter,
     /// Choose, change and write themes.
     #[command(subcommand)]
     Theme(theme::Command),
@@ -33,25 +53,35 @@ enum Cli {
 }
 
 fn main() -> ExitCode {
-    let (text, code) = match Cli::parse() {
+    let result = match Cli::parse() {
         Cli::Check { file } => {
             let (config, mut problems) = file.as_deref().map_or_else(Config::load, Config::load_file);
             let file = file.unwrap_or_else(|| Path::new(FOLDER).join(MAIN_FILE));
             problems.extend(theme::check(&config, &file));
-            report(&problems)
+            Ok(report(&problems))
         }
-        Cli::Theme(command) => match theme::run(command) {
-            Ok(text) => (text, ExitCode::SUCCESS),
-            Err(e) => {
-                eprintln!("mrrp: {e}");
-                return ExitCode::FAILURE;
-            }
-        },
-        Cli::ImportSddm => (sddm::import(), ExitCode::SUCCESS),
+        Cli::Status => succeed(control::tell(&Request::Status)),
+        Cli::Switch { session } => succeed(control::tell(&Request::Switch(session))),
+        Cli::Log => succeed(log::show()),
+        Cli::Reload => succeed(control::tell(&Request::Reload)),
+        Cli::RestartGreeter => succeed(control::tell(&Request::RestartGreeter)),
+        Cli::Theme(command) => succeed(theme::run(command)),
+        Cli::ImportSddm => succeed(Ok(sddm::import())),
+    };
+    let (text, code) = match result {
+        Ok(result) => result,
+        Err(e) => {
+            eprintln!("mrrp: {e}");
+            return ExitCode::FAILURE;
+        }
     };
     // Whoever has closed the pipe has seen enough.
     let _ = io::stdout().write_all(text.as_bytes());
     code
+}
+
+fn succeed(result: Result<String, String>) -> Result<(String, ExitCode), String> {
+    result.map(|text| (text, ExitCode::SUCCESS))
 }
 
 fn report(problems: &[Problem]) -> (String, ExitCode) {

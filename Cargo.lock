@@ -2477,7 +2477,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "mrrp-core",
+ "mrrp-sys",
  "mrrp-theme",
+ "serde_json",
 ]
 
 [[package]]

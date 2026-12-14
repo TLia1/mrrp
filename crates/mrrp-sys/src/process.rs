@@ -5,13 +5,15 @@
 
 use std::ffi::{CString, c_int};
 use std::fmt;
+use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use mrrp_core::control::Memory;
 use rustix::io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
 use rustix::process::{DumpableBehavior, Pid, PidfdFlags, Signal};
 
@@ -203,6 +205,27 @@ pub fn terminate(child: &Child) -> io::Result<()> {
     }
 }
 
+/// Kills the process that a [`pidfd`] is about, which need not be a child.
+pub fn kill(pidfd: impl AsFd) -> io::Result<()> {
+    match rustix::process::pidfd_send_signal(pidfd, Signal::KILL) {
+        Err(Errno::SRCH) | Ok(()) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The number of that process. None if it has ended.
+pub fn id_of(pidfd: impl AsFd) -> Option<u32> {
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_fd().as_raw_fd())).ok()?;
+    // It says -1 about one that is gone.
+    info.lines().find_map(|line| line.strip_prefix("Pid:"))?.trim().parse().ok()
+}
+
+/// How much memory a process has.
+pub fn memory_of(id: u32) -> io::Result<Memory> {
+    let text = fs::read_to_string(format!("/proc/{id}/smaps_rollup"))?;
+    Memory::parse(&text).ok_or_else(|| io::Error::other("the kernel says nothing about its memory"))
+}
+
 fn pid(child: &Child) -> io::Result<Pid> {
     let number = i32::try_from(child.id()).map_err(io::Error::other)?;
     Pid::from_raw(number).ok_or_else(|| io::Error::other("not a process"))
@@ -252,6 +275,24 @@ mod tests {
         let mut buffer = [0; 16];
         assert!(matches!(ours.receive(&mut buffer).unwrap(), Incoming::Message(5, None)));
         assert!(matches!(ours.receive(&mut buffer).unwrap(), Incoming::Closed));
+    }
+
+    #[test]
+    fn a_pidfd_knows_its_process() {
+        let mut child = Command::new("/bin/sh").args(["-c", "read line"]).stdin(std::process::Stdio::piped()).spawn();
+        let child = child.as_mut().unwrap();
+        let pidfd = pidfd(child).unwrap();
+        assert_eq!(id_of(&pidfd), Some(child.id()));
+        kill(&pidfd).unwrap();
+        assert_eq!(Ending(child.wait().unwrap()).to_string(), "signal 9 (SIGKILL)");
+        assert_eq!(id_of(&pidfd), None);
+        kill(&pidfd).unwrap();
+    }
+
+    #[test]
+    fn the_memory_of_a_process_can_be_read() {
+        let memory = memory_of(std::process::id()).unwrap();
+        assert!(memory.private > 0 && memory.private <= memory.rss && memory.pss <= memory.rss, "{memory:?}");
     }
 
     #[test]

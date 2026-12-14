@@ -12,7 +12,10 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, DefaultSession, Environment, PowerAction};
-use crate::message::{FromGreeter, FromWorker, GreeterKind, Login, Running, ToGreeter, ToWorker, VERSION, Wanted};
+use crate::control::{self, Answer, Request, Role, Status};
+use crate::message::{
+    FromGreeter, FromWorker, GreeterKind, Here, Login, Running, SessionState, ToGreeter, ToWorker, VERSION, Wanted,
+};
 use crate::session::SessionId;
 use crate::state::State;
 
@@ -72,6 +75,9 @@ const LONGEST_LIST: usize = 3000;
 /// Each worker gets a number of its own, which is never used again.
 pub type WorkerId = u32;
 
+/// And so does each caller on the control socket.
+pub type ClientId = u32;
+
 /// Something that has happened.
 ///
 /// When several things have, tell the VT in front first, then what workers
@@ -91,6 +97,8 @@ pub enum Event {
     Vt(WorkerId, Result<u32, String>),
     /// This worker's process has ended, or never began, and has been reaped.
     Gone(WorkerId, String),
+    /// So has the desktop of a worker that was [`Self::Gone`] before it.
+    DesktopGone(WorkerId),
     /// The answer to [`Action::HoldSplash`]: whether there is one.
     SplashHeld(bool),
     /// The answer to [`Action::EndSplash`] and [`Action::KillSplash`]. There
@@ -98,6 +106,9 @@ pub enum Event {
     SplashEnded,
     /// The configuration has been read again.
     Rules(Rules),
+    /// Somebody wants something, on the control socket. The kernel says which
+    /// user that is. Answered by [`Action::Answer`] or [`Action::Report`].
+    Request(ClientId, u32, Request),
     /// The service is to stop. The sessions are to go on.
     Stop,
 }
@@ -120,6 +131,12 @@ pub enum Action {
     },
     TellGreeter(ToGreeter),
     TellWorker(WorkerId, ToWorker),
+    /// From now on this worker goes on without the daemon. See to it that the
+    /// next one finds it, and hands it to [`Seat::take_back`].
+    Keep(WorkerId),
+    /// The same for the desktop on this VT, whose worker is gone. Say when it
+    /// has ended too, with [`Event::DesktopGone`].
+    KeepDesktop(WorkerId, u32),
     /// Kill it on the spot: PAM must not notice.
     Kill(WorkerId),
     /// Look for a VT that nobody uses. Answered by [`Event::Vt`].
@@ -145,6 +162,16 @@ pub enum Action {
     Save(State),
     /// Somebody at the login screen wants the computer to do this.
     Power(PowerAction),
+    /// Read the configuration again. Answered by [`Event::Rules`].
+    ReadRules,
+    Answer(ClientId, Answer),
+    /// Answer with this, after adding the daemon's own process, and those of
+    /// these workers, to it.
+    Report {
+        client: ClientId,
+        status: Status,
+        workers: Vec<(Role, WorkerId)>,
+    },
     Log(String),
     /// End the daemon: all is done.
     Exit,
@@ -158,6 +185,8 @@ pub struct Rules {
     pub allow_root: bool,
     pub remember: bool,
     pub reuse: bool,
+    /// How long the login screen stays when nobody needs it.
+    pub idle_exit: Duration,
     /// How long a session may show nothing. None: as long as it likes.
     pub start_timeout: Option<Duration>,
     pub environment: Environment,
@@ -185,6 +214,7 @@ impl From<&Config> for Rules {
             allow_root: config.users.allow_root,
             remember: config.users.remember,
             reuse: config.sessions.reuse,
+            idle_exit: Duration::from_secs(config.greeter.idle_exit.into()),
             start_timeout: match config.sessions.start_timeout {
                 0 => None,
                 seconds => Some(Duration::from_secs(seconds.into())),
@@ -218,6 +248,18 @@ pub struct Start {
     pub at_boot: bool,
     /// The boot splash, if there is one, is the daemon's to end.
     pub splash: bool,
+}
+
+/// What the daemon before this one has started, and that goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// A worker that has a session, or had one.
+    Session,
+    /// A worker that runs a login screen, which has lost its daemon and
+    /// leaves.
+    Greeter,
+    /// A desktop without a worker.
+    Desktop { vt: u32 },
 }
 
 /// The boot splash. One that were left running would paint the console over
@@ -262,8 +304,9 @@ pub struct Seat {
     /// Why it is not the one that the configuration names.
     notice: Option<String>,
     text_failures: u32,
-    /// When to start the next login screen, if there is none. It may be the
-    /// boot splash that it waits for, but not longer than this.
+    /// When to start the next login screen, if there is none and somebody
+    /// needs one. It may be the boot splash that it waits for, but not longer
+    /// than this.
     greeter_due: Option<Instant>,
     splash: Splash,
     /// The login screen's VT is still as the daemon has found it.
@@ -303,6 +346,8 @@ struct Greeter {
     watch: Option<Watch>,
     /// When it has last said something.
     heard: Instant,
+    /// Since when nobody needs it.
+    idle_since: Option<Instant>,
     /// Who it says is logged in.
     logged_in: Vec<String>,
 }
@@ -332,6 +377,23 @@ impl Greeter {
     /// Whether it hears what it is told.
     fn listens(&self) -> bool {
         self.fate == Fate::Stays
+    }
+
+    /// One that has just been started.
+    fn new(id: WorkerId, kind: GreeterKind, now: Instant) -> Self {
+        Self {
+            id,
+            kind,
+            since: now,
+            fate: Fate::Stays,
+            ready: false,
+            leaving: false,
+            in_front_since: None,
+            watch: None,
+            heard: now,
+            idle_since: None,
+            logged_in: Vec::new(),
+        }
     }
 
     /// When it has to have done something, and what it fails to do.
@@ -368,8 +430,18 @@ struct Worker {
     stage: Stage,
     /// Nobody has typed a password for it.
     autologin: bool,
-    /// Who was let in, and to what, if that has a name.
-    login: Option<(String, Option<SessionId>)>,
+    /// Who was let in.
+    login: Option<Who>,
+    /// What logind calls the session, once it is open.
+    name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Who {
+    user: String,
+    uid: u32,
+    /// What was chosen, if that has a name.
+    session: Option<SessionId>,
 }
 
 /// Where a worker is in its life.
@@ -377,6 +449,8 @@ struct Worker {
 enum Stage {
     /// It runs the login screen.
     Greeter,
+    /// Another daemon has started it, and it has not said yet what it does.
+    Unknown,
     /// PAM is asking questions.
     Authenticating,
     /// PAM is content. A VT is being looked for.
@@ -390,6 +464,8 @@ enum Stage {
     Settling { vt: u32, since: Instant, covered: Option<Instant> },
     /// A user is logged in.
     Running { vt: u32 },
+    /// The same, but the worker's process is gone.
+    Orphan { vt: u32 },
     /// The session has ended. The worker answers for its VT until that is in
     /// the background.
     Ended { vt: u32 },
@@ -401,9 +477,15 @@ impl Stage {
     /// The VT of a session that is there, or is about to be.
     fn lives_on(self) -> Option<u32> {
         match self {
-            Self::Opening { vt, .. } | Self::Switching { vt } | Self::Settling { vt, .. } | Self::Running { vt } => {
-                Some(vt)
-            }
+            Self::Opening { vt, .. } | Self::Switching { vt } => Some(vt),
+            stage => stage.desktop(),
+        }
+    }
+
+    /// The VT of a desktop that has been started, and has not ended.
+    fn desktop(self) -> Option<u32> {
+        match self {
+            Self::Settling { vt, .. } | Self::Running { vt } | Self::Orphan { vt } => Some(vt),
             _ => None,
         }
     }
@@ -435,6 +517,8 @@ enum Purpose {
     Start(WorkerId),
     /// This user returns to a session that is running.
     Return(String),
+    /// Its owner wants to see a session.
+    Visit,
 }
 
 impl Seat {
@@ -474,6 +558,45 @@ impl Seat {
         seat
     }
 
+    /// Goes on with what the daemon before this one has started. To be called
+    /// before the first event.
+    pub fn take_back(&mut self, kept: Kept) -> WorkerId {
+        match kept {
+            Kept::Session => {
+                self.go_on_with_sessions();
+                let id = self.new_worker(Stage::Unknown, false);
+                self.act(Action::TellWorker(id, ToWorker::WhoAreYou));
+                id
+            }
+            Kept::Desktop { vt } => {
+                self.go_on_with_sessions();
+                self.new_worker(Stage::Orphan { vt }, false)
+            }
+            Kept::Greeter if self.greeter.is_none() => {
+                let id = self.new_worker(Stage::Greeter, false);
+                let mut greeter = Greeter::new(id, self.greeter_kind, self.now);
+                greeter.fate = Fate::Leaves { by: Some(self.now + ANSWER_LIMIT) };
+                self.greeter = Some(greeter);
+                // Two would fight over the VT.
+                self.greeter_due = None;
+                id
+            }
+            Kept::Greeter => self.new_worker(Stage::Closing { vt: None }, false),
+        }
+    }
+
+    /// Somebody is at work.
+    fn go_on_with_sessions(&mut self) {
+        if self.front != self.vt {
+            self.greeter_due = None;
+        }
+        // Nobody knows whether the other daemon got round to this.
+        if self.splash == Splash::Unknown {
+            self.splash = Splash::Held;
+            self.end_splash();
+        }
+    }
+
     /// The only place that decides what happens next.
     pub fn on(&mut self, event: Event, now: Instant) -> Vec<Action> {
         self.now = now;
@@ -484,18 +607,33 @@ impl Seat {
             Event::Worker(id, message) => self.on_worker(id, message),
             Event::Vt(id, vt) => self.on_vt_found(id, vt),
             Event::Gone(id, how) => self.on_gone(id, &how),
+            Event::DesktopGone(id) => self.on_desktop_gone(id),
             Event::SplashHeld(held) => self.on_splash_held(held),
             Event::SplashEnded => self.on_splash_ended(),
             Event::Rules(rules) => self.on_rules(rules),
+            Event::Request(client, uid, request) => self.on_request(client, uid, request),
             Event::Stop => self.on_stop(),
         }
+        // Before anything else that is due: an autologin that follows a logout
+        // is to find the login screen there.
+        self.leave_dead_vt();
         self.on_time();
-        // Whatever has failed, and however often.
+        self.leave_dead_vt();
+        self.tell_who_is_logged_in();
+        std::mem::take(&mut self.actions)
+    }
+
+    /// Whatever has failed, and however often.
+    fn leave_dead_vt(&mut self) {
         if self.switch.is_none() && (self.deserted || self.is_left_behind(self.front)) {
             self.switch_to(self.vt, Purpose::LoginScreen);
         }
-        self.tell_who_is_logged_in();
-        std::mem::take(&mut self.actions)
+    }
+
+    /// Whether this worker has left a desktop behind, whose end is to be
+    /// watched for.
+    pub fn has_desktop(&self, id: WorkerId) -> bool {
+        matches!(self.stage(id), Some(Stage::Orphan { .. }))
     }
 
     /// When to come back with [`Event::Time`], if nothing happens before.
@@ -511,6 +649,7 @@ impl Seat {
             .chain(self.postponed.as_ref().filter(|_| !self.is_waiting_for_splash()).map(|_| self.not_before))
             .chain(self.greeter_due)
             .chain(self.greeter.as_ref().and_then(Greeter::deadline))
+            .chain(self.idle_until())
             .chain(self.stopping)
             .min()
     }
@@ -518,6 +657,11 @@ impl Seat {
     fn on_time(&mut self) {
         if self.greeter_due.is_some_and(|due| self.now >= due) {
             self.start_greeter();
+        }
+        // With nobody to take it over, it may still be as it was.
+        let is_free = self.greeter.is_none() && self.greeter_due.is_none() && self.stopping.is_none();
+        if self.is_vt_untouched && is_free {
+            self.hold_vt();
         }
         // An autologin waits until there is a login screen to be told of it.
         if self.now >= self.not_before
@@ -545,15 +689,17 @@ impl Seat {
                 Some(Stage::Settling { vt, since, covered: None }) => self.wait_for_picture(id, vt, since),
                 Some(Stage::Settling { vt, covered: Some(covered), .. }) if self.now >= covered + SETTLING => {
                     self.set_stage(id, Stage::Running { vt });
-                    if let Some((user, session)) = self.workers[&id].login.clone() {
+                    if let Some(Who { user, session, .. }) = self.workers[&id].login.clone() {
                         self.remember(&user, session.as_ref());
                     }
+                    self.log(format!("the session on VT {vt} works"));
                     self.dismiss_greeter();
                 }
                 _ => {}
             }
         }
         self.watch_greeter();
+        self.dismiss_idle_greeter();
         let is_done = self.greeter.is_none() && self.splash != Splash::Ending;
         if self.stopping.is_some_and(|limit| is_done || self.now >= limit) {
             self.act(Action::Exit);
@@ -657,19 +803,11 @@ impl Seat {
             self.hold_vt();
         }
         let (id, kind) = (self.new_worker(Stage::Greeter, false), self.greeter_kind);
-        self.greeter = Some(Greeter {
-            id,
-            kind,
-            since: self.now,
-            fate: Fate::Stays,
-            ready: false,
-            leaving: false,
-            in_front_since: None,
-            watch: None,
-            heard: self.now,
-            logged_in: Vec::new(),
-        });
+        self.greeter = Some(Greeter::new(id, kind, self.now));
         self.act(Action::StartGreeter(id, kind));
+        // Its worker is one of those that outlive the daemon, if only for a
+        // moment, and there must not be two login screens.
+        self.act(Action::Keep(id));
         let remembered = if self.rules.remember { self.remembered.for_message() } else { State::default() };
         self.tell_greeter(ToGreeter::Hello { version: VERSION, remembered });
         if let Some(notice) = self.notice.clone() {
@@ -677,6 +815,60 @@ impl Seat {
         }
         if let Some(message) = self.untold.take() {
             self.tell_greeter(message);
+        }
+    }
+
+    /// Whether somebody looks at the login screen, or is about to. Anybody
+    /// else gets one when they come.
+    fn is_greeter_needed(&self) -> bool {
+        self.front == self.vt || self.switch.as_ref().is_some_and(|switch| switch.target == self.vt)
+    }
+
+    /// Starts a login screen as soon as possible, unless there is one.
+    fn want_greeter(&mut self) {
+        if self.greeter.is_none() && self.stopping.is_none() {
+            self.greeter_due.get_or_insert(self.now);
+        }
+    }
+
+    /// Whoever comes next has to log in, so there had better be a login screen.
+    fn want_greeter_if_last(&mut self) {
+        if !self.is_in_use() {
+            self.want_greeter();
+        }
+    }
+
+    /// Whether somebody is logged in, or may be.
+    fn is_in_use(&self) -> bool {
+        self.has_session() || self.workers.values().any(|worker| worker.stage == Stage::Unknown)
+    }
+
+    /// Whether somebody is logged in, or about to be.
+    fn has_session(&self) -> bool {
+        self.workers.values().any(|worker| worker.stage.lives_on().is_some())
+    }
+
+    /// Whether nobody would miss the login screen: somebody is logged in, the
+    /// screen shows something else, and no login needs it to go on. What
+    /// was begun in it and left there is not worth more than its memory.
+    fn is_greeter_idle(&self) -> bool {
+        let has_begun = self.attempt().is_some_and(|id| self.stage(id) != Some(Stage::Authenticating));
+        self.front != self.vt && self.switch.is_none() && !has_begun && !self.is_autologin() && self.has_session()
+    }
+
+    fn idle_until(&self) -> Option<Instant> {
+        let greeter = self.greeter.as_ref().filter(|greeter| greeter.listens())?;
+        Some(greeter.idle_since? + self.rules.idle_exit)
+    }
+
+    fn dismiss_idle_greeter(&mut self) {
+        let is_idle = self.is_greeter_idle();
+        if let Some(greeter) = &mut self.greeter {
+            greeter.idle_since = if is_idle { greeter.idle_since.or(Some(self.now)) } else { None };
+        }
+        if self.idle_until().is_some_and(|until| self.now >= until) {
+            self.log("nobody needs the login screen any more");
+            self.dismiss_greeter();
         }
     }
 
@@ -716,8 +908,8 @@ impl Seat {
         }
     }
 
-    /// Ends the login screen: its work is done. A new one follows, which
-    /// knows nothing of what was typed into this one.
+    /// Ends the login screen: its work is done. The next one starts when
+    /// somebody needs it, and knows nothing of what was typed into this one.
     fn dismiss_greeter(&mut self) {
         if self.is_by_request {
             self.use_preferred_greeter();
@@ -795,7 +987,9 @@ impl Seat {
         self.hold_vt();
         if let Fate::Leaves { .. } = greeter.fate {
             self.text_failures = 0;
-            self.greeter_due = Some(self.now);
+            if self.is_greeter_needed() {
+                self.want_greeter();
+            }
             return;
         }
         let what = if let Fate::Hangs(what) = greeter.fate { what } else { "ended by itself" };
@@ -811,7 +1005,9 @@ impl Seat {
         self.notice = Some(format!("{notice}. It {what}."));
         self.greeter_kind = next;
         self.is_by_request = false;
-        self.greeter_due = Some(self.now);
+        if self.is_greeter_needed() {
+            self.want_greeter();
+        }
     }
 
     /// There is nothing simpler, so it gets another chance.
@@ -823,8 +1019,10 @@ impl Seat {
         if self.text_failures >= TEXT_TRIES {
             return self.act(Action::GiveUp(format!("the login screen has failed {TEXT_TRIES} times in a row")));
         }
-        self.log("the login screen ended by itself, starting it again");
-        self.greeter_due = Some(self.now + GREETER_PAUSE * self.text_failures);
+        self.log("the login screen ended by itself");
+        if self.is_greeter_needed() {
+            self.greeter_due = Some(self.now + GREETER_PAUSE * self.text_failures);
+        }
     }
 
     /// Whose name has a mark on the login screen. Not the text greeter's.
@@ -832,7 +1030,7 @@ impl Seat {
         let mut length = 0;
         let mut users: Vec<String> = Vec::new();
         for worker in self.workers.values() {
-            if let (Stage::Settling { .. } | Stage::Running { .. }, Some((user, _))) = (worker.stage, &worker.login)
+            if let (Some(_), Some(Who { user, .. })) = (worker.stage.desktop(), &worker.login)
                 && !users.contains(user)
             {
                 length += user.len() + 2;
@@ -931,7 +1129,12 @@ impl Seat {
             | Stage::Opening { .. }
             | Stage::Switching { .. }
             | Stage::Settling { .. } => Some(id),
-            Stage::Greeter | Stage::Running { .. } | Stage::Ended { .. } | Stage::Closing { .. } => None,
+            Stage::Greeter
+            | Stage::Unknown
+            | Stage::Running { .. }
+            | Stage::Orphan { .. }
+            | Stage::Ended { .. }
+            | Stage::Closing { .. } => None,
         })
     }
 
@@ -997,7 +1200,7 @@ impl Seat {
 
     fn new_worker(&mut self, stage: Stage, autologin: bool) -> WorkerId {
         self.last_id += 1;
-        self.workers.insert(self.last_id, Worker { stage, autologin, login: None });
+        self.workers.insert(self.last_id, Worker { stage, autologin, login: None, name: None });
         self.last_id
     }
 
@@ -1021,17 +1224,25 @@ impl Seat {
     fn on_worker(&mut self, id: WorkerId, message: FromWorker) {
         let Some(stage) = self.stage(id) else { return };
         match (message, stage) {
+            (FromWorker::Here(here), Stage::Unknown) => self.on_here(id, here),
+            // Said to the daemon before this one, and still true.
+            (_, Stage::Unknown) => {}
+            // The other process that it speaks of is not the seat's business.
+            (FromWorker::Started, _) => {}
             (FromWorker::Denied { retry_after_ms }, Stage::Authenticating) => {
                 self.log(format!("login refused, the next attempt waits {retry_after_ms} ms"));
                 self.not_before = self.now + Duration::from_millis(retry_after_ms.into());
                 self.set_stage(id, Stage::Closing { vt: None });
             }
-            (FromWorker::Accepted { user, session, running }, Stage::Authenticating) => {
-                self.on_accepted(id, user, session, running);
+            (FromWorker::Accepted { user, uid, session, running }, Stage::Authenticating) => {
+                self.on_accepted(id, Who { user, uid, session }, running);
             }
             // It is shown as soon as the login screen agrees, see `on_time`.
-            (FromWorker::SessionOpen, Stage::Opening { vt, farewell, farewell_by, .. }) => {
+            (FromWorker::SessionOpen { id: name }, Stage::Opening { vt, farewell, farewell_by, .. }) => {
                 self.set_stage(id, Stage::Opening { vt, open: true, farewell, farewell_by });
+                if let Some(worker) = self.workers.get_mut(&id) {
+                    worker.name = name;
+                }
             }
             (FromWorker::Ended { how }, Stage::Greeter) => self.log(format!("the login screen has ended: {how}")),
             (FromWorker::Failed { reason }, Stage::Greeter) => {
@@ -1061,10 +1272,38 @@ impl Seat {
         }
     }
 
-    fn on_accepted(&mut self, id: WorkerId, user: String, session: Option<SessionId>, running: Option<Running>) {
-        // logind may not have heard yet that a session is over.
-        let running = running.filter(|running| self.rules.reuse && !self.is_left_behind(running.vt));
+    /// A worker of the daemon before this one says what it is.
+    fn on_here(&mut self, id: WorkerId, here: Here) {
+        let Here { version, user, uid, session, id: name, vt, state, .. } = here;
+        self.log(format!("there is a session of {user} on VT {vt}, {state:?}, with a worker of version {version}"));
+        if let Some(worker) = self.workers.get_mut(&id) {
+            worker.login = Some(Who { user, uid, session });
+            worker.name = name;
+        }
+        match state {
+            SessionState::Running => self.set_stage(id, Stage::Running { vt }),
+            SessionState::Ended => self.on_session_ended(id, vt),
+            // Who wanted it is at the login screen again by now.
+            SessionState::Waiting => {
+                self.act(Action::TellWorker(id, ToWorker::Release { explain: false }));
+                self.set_stage(id, Stage::Closing { vt: Some(vt) });
+                self.want_greeter_if_last();
+            }
+        }
+    }
+
+    fn on_accepted(&mut self, id: WorkerId, who: Who, running: Option<Running>) {
+        // logind may not have heard yet that a session is over, and takes one
+        // for over when it only has no worker any more.
+        let running = running
+            .filter(|running| !self.is_left_behind(running.vt))
+            .or_else(|| {
+                let (_, worker, _, vt) = self.desktops_of(who.uid).find(|(_, _, other, _)| other.uid == who.uid)?;
+                Some(Running { id: worker.name.clone()?, vt })
+            })
+            .filter(|_| self.rules.reuse);
         if let Some(Running { id: name, vt }) = running {
+            let user = who.user;
             self.log(format!("{user} returns to session {name} on VT {vt}"));
             self.act(Action::TellWorker(id, ToWorker::Release { explain: false }));
             self.set_stage(id, Stage::Closing { vt: None });
@@ -1076,15 +1315,14 @@ impl Seat {
         }
         if let Some(worker) = self.workers.get_mut(&id) {
             worker.stage = Stage::Accepted;
-            worker.login = Some((user, session));
+            worker.login = Some(who);
         }
         self.act(Action::FindVt(id));
     }
 
     fn on_vt_found(&mut self, id: WorkerId, vt: Result<u32, String>) {
-        let Some(Worker { stage: Stage::Accepted, login: Some((user, session)), .. }) = self.workers.get(&id) else {
-            return;
-        };
+        let Some(Worker { stage: Stage::Accepted, login: Some(who), .. }) = self.workers.get(&id) else { return };
+        let Who { user, session, .. } = who.clone();
         let vt = match vt {
             Ok(vt) => vt,
             Err(e) => {
@@ -1110,7 +1348,7 @@ impl Seat {
     }
 
     fn on_gone(&mut self, id: WorkerId, how: &str) {
-        let Some(worker) = self.workers.remove(&id) else { return };
+        let Some(mut worker) = self.workers.remove(&id) else { return };
         match worker.stage {
             Stage::Greeter => {
                 if let Some(greeter) = self.greeter.take_if(|greeter| greeter.id == id) {
@@ -1128,18 +1366,37 @@ impl Seat {
                 self.tell_failure(format!("The session was not started: {how}"), Vec::new());
                 self.return_from(vt);
             }
-            Stage::Settling { vt, .. } => {
+            Stage::Settling { vt, .. } | Stage::Running { vt } => {
                 self.log(format!("the worker of the session on VT {vt} has ended: {how}; the session goes on"));
-                self.dismiss_greeter();
-            }
-            Stage::Running { vt } => {
-                self.log(format!("the worker of the session on VT {vt} has ended: {how}; the session goes on"));
+                let is_settled = worker.stage == Stage::Running { vt };
+                worker.stage = Stage::Orphan { vt };
+                self.workers.insert(id, worker);
+                self.act(Action::KeepDesktop(id, vt));
+                // Nobody is left to ask how the session does.
+                if !is_settled {
+                    self.dismiss_greeter();
+                }
             }
             Stage::Ended { vt } | Stage::Closing { vt: Some(vt) } => self.return_from(vt),
-            Stage::Closing { vt: None } => {}
+            Stage::Unknown => {
+                self.log(format!("a worker of the daemon before this one has ended: {how}"));
+                self.want_greeter_if_last();
+            }
+            Stage::Closing { vt: None } | Stage::Orphan { .. } => {}
         }
         // If it has not sent a log, there is none.
         self.report_failure(id, Vec::new());
+    }
+
+    /// Nobody else would have noticed.
+    fn on_desktop_gone(&mut self, id: WorkerId) {
+        let Some(Stage::Orphan { vt }) = self.stage(id) else { return };
+        self.log(format!("the session on VT {vt} has ended, without its worker"));
+        self.workers.remove(&id);
+        let in_front = self.front == vt;
+        self.return_from(vt);
+        self.want_greeter_if_last();
+        self.log_in_again(in_front);
     }
 
     fn report_failure(&mut self, id: WorkerId, log: Vec<String>) {
@@ -1201,6 +1458,9 @@ impl Seat {
     fn show_session(&mut self, id: WorkerId) {
         if let Some(Stage::Opening { vt, .. }) = self.stage(id) {
             self.set_stage(id, Stage::Switching { vt });
+            // Before anything changes on the screen: if this daemon ends, the
+            // next one has to know that nobody is at home there.
+            self.act(Action::Keep(id));
             self.switch_to(vt, Purpose::Start(id));
         }
     }
@@ -1208,6 +1468,7 @@ impl Seat {
     fn on_session_ended(&mut self, id: WorkerId, vt: u32) {
         self.set_stage(id, Stage::Ended { vt });
         self.return_from(vt);
+        self.want_greeter_if_last();
         // Nobody is looking, so nothing has to change in front of them.
         self.release_background_vts();
     }
@@ -1215,11 +1476,10 @@ impl Seat {
     /// After a logout, not after every end of a session: if somebody else is
     /// still logged in or logging in, the seat is theirs.
     fn log_in_again(&mut self, in_front: bool) {
-        let in_use = self.workers.values().any(|worker| matches!(worker.stage, Stage::Running { .. }));
         let again = self.rules.autologin.as_ref().is_some_and(|autologin| autologin.again);
         if again
             && in_front
-            && !in_use
+            && !self.is_in_use()
             && self.attempt().is_none()
             && self.postponed.is_none()
             && self.stopping.is_none()
@@ -1244,6 +1504,10 @@ impl Seat {
 
     fn switch_to(&mut self, target: u32, purpose: Purpose) {
         self.switch = Some(Switch { target, purpose, began: self.now, ask_at: self.now });
+        // It can get ready while the kernel switches.
+        if target == self.vt {
+            self.want_greeter();
+        }
         self.ask_for_switch();
     }
 
@@ -1268,6 +1532,8 @@ impl Seat {
             Purpose::Return(_) => {
                 self.tell_failure("The screen did not change to the running session.".to_owned(), Vec::new());
             }
+            // Whoever wanted that can see that it did not happen.
+            Purpose::Visit => {}
             // The kernel waits for an owner that does not answer, or refuses.
             // In text mode and without one it has no reason to.
             Purpose::LoginScreen => self.release(|_| true),
@@ -1279,12 +1545,15 @@ impl Seat {
             self.log(format!("VT {vt} is in front"));
             self.front = vt;
             self.deserted = false;
+            if vt == self.vt {
+                self.want_greeter();
+            }
         }
         if let Some(switch) = self.switch.take_if(|switch| switch.target == vt) {
             let took = self.now.duration_since(switch.began).as_millis();
             self.log(format!("VT {vt} came to the front in {took} ms"));
             match switch.purpose {
-                Purpose::LoginScreen => {}
+                Purpose::LoginScreen | Purpose::Visit => {}
                 Purpose::Start(id) => {
                     self.act(Action::TellWorker(id, ToWorker::Go));
                     self.set_stage(id, Stage::Settling { vt, since: self.now, covered: None });
@@ -1318,6 +1587,101 @@ impl Seat {
             self.act(Action::TellWorker(id, ToWorker::Release { explain }));
             self.set_stage(id, Stage::Closing { vt: Some(vt) });
         }
+    }
+
+    // The control socket
+
+    fn on_request(&mut self, client: ClientId, uid: u32, request: Request) {
+        let result = match request {
+            Request::Status => return self.report(client, uid),
+            Request::Switch(None) => self.show_login_screen(uid),
+            Request::Switch(Some(name)) => self.visit(uid, &name),
+            Request::Reload | Request::RestartGreeter if uid != 0 => Err("only root may do that".to_owned()),
+            Request::Reload => {
+                self.act(Action::ReadRules);
+                Ok(())
+            }
+            Request::RestartGreeter => self.restart_greeter(),
+        };
+        self.act(Action::Answer(client, result.map_or_else(Answer::Refused, |()| Answer::Done)));
+    }
+
+    /// The desktops that are there, with their VT, for the owner's eyes and
+    /// root's.
+    fn desktops_of(&self, uid: u32) -> impl Iterator<Item = (WorkerId, &Worker, &Who, u32)> {
+        self.workers.iter().filter_map(move |(&id, worker)| {
+            let who = worker.login.as_ref().filter(|who| uid == 0 || who.uid == uid)?;
+            Some((id, worker, who, worker.stage.desktop()?))
+        })
+    }
+
+    fn report(&mut self, client: ClientId, uid: u32) {
+        let mut sessions = Vec::new();
+        let mut workers = Vec::new();
+        if let Some(greeter) = &self.greeter {
+            workers.extend([(Role::GreetersWorker, greeter.id), (Role::Greeter, greeter.id)]);
+        }
+        for (id, worker, who, vt) in self.desktops_of(uid).take(control::MOST_SESSIONS) {
+            let Who { user, session, .. } = who.clone();
+            sessions.push(control::Session { id: worker.name.clone(), user, desktop: session, vt });
+            if !matches!(worker.stage, Stage::Orphan { .. }) {
+                workers.push((Role::Worker { vt }, id));
+            }
+        }
+        sessions.sort_by_key(|session| session.vt);
+        let status = Status { front: self.front, login_vt: self.vt, sessions, processes: Vec::new() };
+        self.act(Action::Report { client, status, workers });
+    }
+
+    /// Whether the screen is about to change anyway. Two who want different
+    /// things would leave it to chance who gets them.
+    fn expect_no_change(&self) -> Result<(), String> {
+        let is_starting = self.attempt().is_some_and(|id| self.stage(id) != Some(Stage::Authenticating));
+        match () {
+            () if self.stopping.is_some() => Err("Mrrp is stopping".to_owned()),
+            () if is_starting => Err("a session is only just starting, try again in a moment".to_owned()),
+            () if self.switch.is_some() => Err("the screen is changing already, try again in a moment".to_owned()),
+            () => Ok(()),
+        }
+    }
+
+    /// For somebody who leaves their session to another person. Nobody else
+    /// may take the screen away from them.
+    fn show_login_screen(&mut self, uid: u32) -> Result<(), String> {
+        let is_theirs = uid == 0 || self.desktops_of(uid).any(|(.., vt)| vt == self.front);
+        if !is_theirs {
+            return Err("only root and whoever's session is in front may do that".to_owned());
+        }
+        self.expect_no_change()?;
+        if self.front != self.vt {
+            self.log(format!("user {uid} wants the login screen"));
+            self.switch_to(self.vt, Purpose::LoginScreen);
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, uid: u32, name: &str) -> Result<(), String> {
+        let found = self.desktops_of(uid).find(|(_, worker, ..)| worker.name.as_deref() == Some(name));
+        // Not a word about whether somebody else has one of that name.
+        let Some(vt) = found.map(|(.., vt)| vt) else {
+            return Err(format!("there is no session {name:?} here, or it is not yours"));
+        };
+        self.expect_no_change()?;
+        if self.front != vt {
+            self.log(format!("user {uid} wants session {name} on VT {vt}"));
+            self.switch_to(vt, Purpose::Visit);
+        }
+        Ok(())
+    }
+
+    /// With everything as the configuration says, also if that has failed
+    /// before.
+    fn restart_greeter(&mut self) -> Result<(), String> {
+        self.expect_no_change()?;
+        self.abandon_attempt();
+        self.use_preferred_greeter();
+        self.dismiss_greeter();
+        Ok(())
     }
 
     fn act(&mut self, action: Action) {

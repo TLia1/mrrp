@@ -44,10 +44,9 @@ pub fn run() -> Result<()> {
     ensure!(processes(&COMMAND)? == [greeter], "the greeter has left before the session was there");
     wait_for("the greeter leaves", || Ok(!processes(&COMMAND)?.contains(&greeter)))?;
     println!("ok: it stays until the session can be seen");
-    wait_for("there is another one", || Ok(processes(&COMMAND)?.len() == 1))?;
     log_out(&seat)?;
 
-    wait_for("it asks for a name", asks_for_name)?;
+    wait_for("there is another one", || Ok(processes(&COMMAND)?.len() == 1 && asks_for_name()?))?;
     std::thread::sleep(REACTION);
     seat.keyboard.press(&[CTRL, ALT, F3])?;
     seat.wait_for_front(3)?;

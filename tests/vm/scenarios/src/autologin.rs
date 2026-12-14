@@ -9,8 +9,8 @@ use anyhow::{Result, ensure};
 use crate::inside;
 use crate::keyboard::{M, SUPER};
 use crate::seat::{
-    LOGIN_VT, Seat, asks_for_name, configure, configure_desktop, console_text, greeters, no_user_session, restart_mrrp,
-    run as command, wait_for, workers,
+    LOGIN_VT, Seat, asks_for_name, configure, configure_desktop, console_text, greeters, has_login_screen,
+    no_user_session, restart_mrrp, run as command, wait_for,
 };
 
 /// Long enough for another login, if there were one.
@@ -40,17 +40,15 @@ pub fn run() -> Result<()> {
 
     log_out(&seat)?;
     std::thread::sleep(A_WHILE);
-    ensure!(no_user_session()? && asks_for_name()?, "a logout does not last");
+    ensure!(no_user_session()? && has_login_screen()?, "a logout does not last");
     restart_mrrp()?;
     std::thread::sleep(A_WHILE);
-    ensure!(no_user_session()? && asks_for_name()?, "a restart of the service logs the user in again");
+    ensure!(no_user_session()? && has_login_screen()?, "a restart of the service logs the user in again");
     println!("ok: after a logout it is not repeated, not even by a restart of the service");
 
     configure("[autologin]\nuser = \"tester\"\nagain = true\n")?;
     command("systemctl", &["reload", "mrrp.service"])?;
-    let greeter = greeters()?;
     let first = seat.log_in()?;
-    wait_for("the session counts as working", || Ok(greeters()? != greeter && workers()?.len() == 2))?;
     log_out(&seat)?;
     let second = seat.desktop()?;
     ensure!(second.id() != first.id(), "it is still the same session");
@@ -61,7 +59,7 @@ pub fn run() -> Result<()> {
 
 /// Leaves the desktop, after it has been there long enough to be no failure.
 fn log_out(seat: &Seat) -> Result<()> {
-    wait_for("a login screen waits behind the desktop", asks_for_name)?;
+    wait_for("the session counts as working", || Ok(greeters()?.is_empty()))?;
     fs::remove_file(inside::REPORT)?;
     seat.keyboard.press(&[SUPER, M])?;
     wait_for("the session is over", no_user_session)?;

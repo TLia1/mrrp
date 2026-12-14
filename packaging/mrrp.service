@@ -19,6 +19,10 @@ RestartSec=0
 # Restart without passing through "failed", so OnFailure= fires only when Mrrp gives up.
 RestartMode=direct
 KillMode=mixed
+# Mrrp leaves its ends of the sessions' sockets with systemd, also while it is
+# stopped, so that the next one can go on with them.
+FileDescriptorStoreMax=64
+FileDescriptorStorePreserve=yes
 # For pam_systemd_loadkey and autologin on encrypted disks.
 KeyringMode=inherit
 StateDirectory=mrrp

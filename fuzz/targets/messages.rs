@@ -6,6 +6,7 @@
 use std::fmt::Debug;
 
 use libfuzzer_sys::fuzz_target;
+use mrrp_core::control;
 use mrrp_core::message::{
     Answer, DeserializeOwned, FromGreeter, FromWorker, Prompt, Serialize, ToGreeter, ToWorker, buffer, decode, encode,
 };
@@ -17,6 +18,8 @@ fuzz_target!(|bytes: &[u8]| {
     there_and_back::<Answer>(bytes);
     there_and_back::<ToWorker>(bytes);
     there_and_back::<FromWorker>(bytes);
+    there_and_back::<control::Request>(bytes);
+    there_and_back::<control::Answer>(bytes);
 });
 
 fn there_and_back<T: Serialize + DeserializeOwned + PartialEq + Debug>(bytes: &[u8]) {

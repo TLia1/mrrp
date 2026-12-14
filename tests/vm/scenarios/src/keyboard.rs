@@ -28,6 +28,7 @@ pub const ENTER: u16 = 28;
 pub const CTRL: u16 = 29;
 pub const ALT: u16 = 56;
 pub const F1: u16 = 59;
+pub const F2: u16 = 60;
 pub const F3: u16 = 61;
 pub const SUPER: u16 = 125;
 pub const M: u16 = 50;

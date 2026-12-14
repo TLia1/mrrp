@@ -44,10 +44,9 @@ pub fn autologin() -> Result<()> {
     );
     println!("ok: the desktop follows the splash, with nothing in between");
 
-    let greeter = graphical::greeter()?;
-    wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
+    wait_for("the login screen is gone", graphical::is_gone)?;
     monitor.expect_no_gap(start)?;
-    println!("ok: it settles, and a login screen waits behind it");
+    println!("ok: it settles, and nobody has seen a login screen");
     Ok(())
 }
 

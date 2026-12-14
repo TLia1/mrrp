@@ -216,6 +216,7 @@ Property tests feed it events in random order and check what must always hold:
 - The greeter is never told to exit before the session covers the screen and has then survived its settling time.
 - Whatever fails, the next state shows a login screen or a session.
 - The login screen's VT is never without an owner, and the boot splash never outlives the first other picture.
+- All of this stays true if, between any two events, the daemon is replaced by a new one that knows only what systemd has kept.
 
 They found three flaws that no one had thought of. The kernel can give a VT's number to a new session before the old one's worker is gone, so "the session on VT 3 has ended" may be about the wrong one. When a switch back to a running session fails, the VT in front may have lost its session meanwhile, with nobody left to leave it. And the log of a session that has crashed may arrive when the next login is already under way, and must not be mistaken for that one's.
 
@@ -264,7 +265,7 @@ mrrp/
 ├── themes/                 # bundled themes: default, side-panel, penumbra
 ├── packaging/              # unit, PAM files, sysusers, tmpfiles, PKGBUILD
 ├── fuzz/                   # fuzz targets, a workspace of its own
-├── xtask/                  # cargo xtask vm | test | lint | deps | golden, later memory | dist
+├── xtask/                  # cargo xtask vm | test | lint | deps | golden | memory, later dist
 ├── tests/
 │   ├── golden/             # pictures of the bundled themes
 │   └── vm/
@@ -285,7 +286,7 @@ A crate gets its dependencies in the milestone that first uses them. These are t
 | `mrrp-theme` | `slint`, `slint-interpreter`, `image` |
 | `mrrp-greeter` | `mrrp-theme`, `drm`, `input`, `xkbcommon`, `libseat`, `udev`, `xcursor`, `landlock` |
 | `mrrp-preview` | `mrrp-theme`, `winit`, `softbuffer`, `clap` |
-| `mrrp-cli` | `mrrp-core`, `mrrp-theme`, `clap` |
+| `mrrp-cli` | `mrrp-core`, `mrrp-sys`, `mrrp-theme`, `clap`, `serde_json` |
 | `mrrp-greetd` | `mrrp-core`, `mrrp-sys`, `greetd_ipc`, `serde_json` |
 | `mrrp-dbus` | `zbus` |
 
@@ -680,7 +681,7 @@ pub fn switch_to(console: &Vt, target: u32, limit: Duration) -> Result<(), Switc
 | User switch: key press to login screen | The desktop's last frame | 155 to 177 ms |
 | Back to the running session | Login screen | 47 ms |
 
-M4 was measured over 300 logins in three runs of `hundred-logins` *(VM)*. None had a gap. From Enter to Mango's first frame it took 369 to 682 ms, in each run half of them within 422 to 435 ms. At each logout, the screen was black for 59 to 156 ms, half of them within 82 ms. With themes and the sandbox (M5, one run), there was still no gap, half of the logins took up to 462 ms, and half of the logouts up to 88 ms.
+M4 was measured over 300 logins in three runs of `hundred-logins` *(VM)*. None had a gap. From Enter to Mango's first frame it took 369 to 682 ms, in each run half of them within 422 to 435 ms. At each logout, the screen was black for 59 to 156 ms, half of them within 82 ms. With themes and the sandbox (M5, one run), there was still no gap, half of the logins took up to 462 ms, and half of the logouts up to 88 ms. Since M6, a login screen is started anew after each logout from a session that has settled, and that costs nothing that can be seen: in two runs, there were 62 to 233 ms of black, half of them within 81 and 93 ms. Half of the logins took up to 436 and 502 ms, with other VMs at work beside them, and none had a gap.
 
 In the same VM, SDDM with `DisplayServer=x11-user` showed nothing for 13 ms and then the text console for 400 ms at each login. With `x11` it had no gap either.
 
@@ -700,7 +701,15 @@ In the same VM, SDDM with `DisplayServer=x11-user` showed nothing for 13 ms and 
 
 While no greeter runs, the daemon itself owns VT 1, in graphics mode. It is told within 0.3 ms when someone switches there, starts a greeter, and the old desktop's last frame stays until the login screen is drawn. Logging in as a user who is already there just switches back.
 
-Until M6 starts the greeter on demand, such moments are short: before the first one, and between one and the next. When the daemon ends without a greeter, it gives VT 1 back as a text console, so that a text login can be seen there.
+A greeter is started when somebody needs one, and leaves when nobody does:
+
+| Starts | Leaves |
+| --- | --- |
+| VT 1 comes to the front, by Ctrl+Alt+F1 or `mrrp switch` | 3 s after the first frame of the session it has started |
+| The last session has ended, even if another VT is in front | `idle_exit` seconds after somebody has gone from it back to a session |
+| Another one has ended while it was needed | Never while VT 1 is in front, or while nobody is logged in |
+
+A name that was typed and left there goes with it. When the daemon ends without a greeter, it gives VT 1 back as a text console, so that a text login can be seen there. The next daemon takes it again.
 
 On logout the compositor closes the display, so the kernel shows its own empty buffer until the greeter draws. VT 2 is still in graphics mode, so this is black rather than text.
 
@@ -752,7 +761,16 @@ While a user is logged in, Mrrp is two sleeping processes. The target is at most
 | Greeter, login screen shown | 40,000 kB | 20,100 kB | 31,700 kB | 34,900 kB |
 | Greeter, user logged in | 0 | 0 | 0 | 0 |
 
-The targets leave room because the prototype daemon has no config, no control socket and no state. With config and state (M2), the daemon has 180 kB of private memory and a session's worker 852 kB *(VM)*. The greeter's figure is for one 1080p monitor with a wallpaper. M3's, with the built-in theme and no wallpaper, uses 25,300 kB (PSS), 15,000 of them private *(VM)*. Two screen buffers of 8.3 MB come on top, in the graphics driver.
+The prototype daemon had no config, no control socket and no state, so the targets leave room. This is what M6 has, as `cargo xtask memory` measures it *(VM)*:
+
+| Process | Private | PSS | RSS |
+| --- | --- | --- | --- |
+| `mrrpd`, 10 s after a login | 184 kB | 605 kB | 2,932 kB |
+| Worker, 10 s after a login | 852 kB | 4,894 kB | 8,680 kB |
+| Greeter, login screen shown | 17,424 kB | 28,201 kB | 31,740 kB |
+| The greeter's own worker | 376 kB | 1,513 kB | 4,432 kB |
+
+The greeter's figures are for one monitor: the prototype's at 1080p with a wallpaper, M6's with the default theme. Two screen buffers of 8.3 MB come on top, in the graphics driver.
 
 ### Compared with SDDM
 
@@ -796,7 +814,9 @@ The class is set in one line of `/etc/pam.d/mrrp-greeter`. Its side effect is th
 sudo grep -E '^(Rss|Pss|Anonymous):' /proc/$(pidof -s mrrpd)/smaps_rollup
 ```
 
-`cargo xtask memory` logs in inside the VM, waits 10 s, reads these lines for every Mrrp process and fails above the budget. A second run logs in and out 200 times and fails if the daemon has grown by more than 64 kB.
+`cargo xtask memory` logs in inside the VM, waits 10 s, reads these lines for every Mrrp process and fails above the budget. A second run logs in and out 200 times and fails if the daemon has grown by more than 64 kB, or has more files open, or if systemd keeps more for it than after the first login.
+
+The daemon grew by 28 kB in each of two runs *(VM)*: 184 kB after the first login, 208 after 50, 212 after 100, and still 212 after 200.
 
 ## Rendering stack
 
@@ -1291,8 +1311,10 @@ The greeter receives these values in its first message and cannot write them. Wi
 | `status` | Everyone, limited to their own sessions |
 | `switch` (show the login screen) | Root, and the user whose session is in front |
 | `switch <session>` | Root, and the owner of that session |
-| `avatar`, with an open file | Root, and each user for their own picture. The daemon copies up to 4 MiB and never decodes it |
 | `reload`, `restart-greeter` | Root |
+| `avatar`, with an open file (not there yet, and in no milestone) | Root, and each user for their own picture. The daemon copies up to 4 MiB and never decodes it |
+
+There is one request and one answer, and the daemon hangs up. It serves 16 callers at a time, and none of them can make it wait. A session is named as logind names it. For somebody who asks about a session of another user, it does not exist.
 
 A desktop's "Switch user" button can simply run `mrrp switch`.
 
@@ -1381,14 +1403,20 @@ Three more rows were tested *(VM)*, with the unit file shown under [Packaging](#
 
 ### How a session outlives the daemon
 
-1. The daemon gives systemd a copy of each worker's socket (`FDSTORE=1`). `FileDescriptorStorePreserve=yes` keeps it even while the service is stopped.
+1. The daemon gives systemd a copy of each worker's socket (`FDSTORE=1`), before the session's VT comes to the front. `FileDescriptorStorePreserve=yes` keeps it even while the service is stopped.
 2. Workers belong to their session's scope and not to the service, so stopping the service does not touch them.
 3. A worker whose daemon has gone simply goes on waiting for its session.
 4. The new daemon receives the sockets, asks each worker who it is and which process it started, and continues.
 
-The daemon also holds a pidfd for each session's first process. It normally hears from the worker that a desktop has ended, and the pidfd tells it when the worker cannot.
+The daemon also holds a pidfd for each session's first process. It normally hears from the worker that a desktop has ended, and the pidfd tells it when the worker cannot. Once a worker has died, systemd keeps the pidfd in place of the socket, so the next daemon still notices the desktop's end.
 
-The messages between daemon and worker carry a version number, so a new daemon can talk to a worker that started before an upgrade.
+The next daemon cannot know whether a session has drawn anything yet, so it takes each one for a session that works. Whoever goes back to one that is still starting may see a moment of black.
+
+What does not survive is the login screen. It ends with its daemon, and the next one starts another if it is needed. A password that was being typed has to be typed again.
+
+If the daemon and a worker die at the same moment, the next daemon knows nothing of that desktop. It goes on, but its end is not noticed.
+
+The question "who are you?" and its answer never change, and a test compares their bytes. The answer has the version of all other messages in it, so a new daemon can talk to a worker that started before an upgrade.
 
 ### The text greeter
 
@@ -1405,9 +1433,9 @@ Which users and sessions are offered, and which of them are selected, is decided
 
 ### Logging
 
-- Daemon, worker and greeter write to the journal. Each line carries the milliseconds since the last key event, so one login reads as a timeline.
+- Daemon, worker and greeter write to the journal, which adds the time to each line.
 - Every change of a VT's mode or owner is logged. Black screens are impossible to debug without it.
-- `mrrp log` shows the last login: timeline, warnings, and the session's own output.
+- `mrrp log` shows the last login as a timeline, with the milliseconds since the password was entered, and up to 50 lines of the session's own output. It needs the right to read the system's journal: root, or a member of `wheel`, `adm` or `systemd-journal`.
 
 ## Tooling
 
@@ -1424,7 +1452,8 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 | `mrrp status` | Sessions, VTs, and the memory each Mrrp process uses |
 | `mrrp switch [SESSION]` | Shows the login screen, or goes to a running session |
 | `mrrp log` | The last login as a timeline |
-| `mrrp avatar set FILE` | Sets your own picture |
+| `mrrp reload`, `restart-greeter` | Reads the configuration again, begins anew with the login screen |
+| `mrrp avatar set FILE` | Sets your own picture. Not there yet |
 | `mrrp import-sddm` | Prints the equivalent of your SDDM configuration |
 
 ### xtask
@@ -1436,7 +1465,7 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 | `cargo xtask lint` | M0 | Checks the formatting, runs Clippy with warnings denied, then `deps` |
 | `cargo xtask deps` | M0 | Checks `mrrpd`'s dependencies against the allow-list |
 | `cargo xtask golden [--update]` | M5 | Renders the bundled themes and compares them with stored images |
-| `cargo xtask memory` | M6 | Checks the memory budget |
+| `cargo xtask memory` | M6 | Checks the memory budget, and the daemon's growth over 200 logins. Takes 6 minutes |
 | `cargo xtask dist` | M7 | Builds the files of the package |
 
 - `vm` opens the VM's screen in a window. `--shell` puts a root shell in the terminal instead, and with `--window` you get both. `exit` ends the VM, and Ctrl+A X does when it hangs.
@@ -1445,7 +1474,7 @@ The `mrrp` command manages an installation, `mrrp-preview` shows themes on the d
 
 ### The test VM
 
-The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and most scenarios 5 to 25 s with the boot. `stall` takes 4 minutes, `hundred-logins` 3, and all of them together 13. `tests/vm/README.md` says how to log in and how to add a scenario.
+The VM boots the laptop's own kernel and `/usr`, read-only, with a small `/etc` of its own. There is no disk image to build, nothing to download and no root needed. From power-on to the test service takes about 3 s, and most scenarios 5 to 25 s with the boot. `stall` takes 4 minutes, `hundred-logins` 3, and all of them together 14. `tests/vm/README.md` says how to log in and how to add a scenario.
 
 This is what `cargo xtask test lost-switch` starts, in `target/vm/test/lost-switch`:
 
@@ -1497,17 +1526,16 @@ The package is called `mrrp` and installs:
 
 `mrrp-preview` is a separate package, because it needs a desktop's libraries. On Arch, the dependencies are `pam`, `systemd`, `seatd` (for libseat), `libinput`, `libxkbcommon` and `fontconfig`.
 
-This unit was tested in the VM with the prototype daemon. `packaging/mrrp.service` grows towards it: the descriptor store comes with M6.
+This is `packaging/mrrp.service`:
 
 ```ini
 [Unit]
 Description=Mrrp display manager
-Documentation=man:mrrpd(8)
-# The boot splash is Mrrp's to end, so it stays until the login screen is drawn.
+After=systemd-user-sessions.service systemd-logind.service
+# Mrrp ends the boot splash itself, when the login screen has been drawn.
 Conflicts=getty@tty1.service plymouth-quit.service
 After=getty@tty1.service plymouth-quit.service plymouth-start.service
-After=systemd-user-sessions.service systemd-logind.service
-# Never leave a machine without a way in.
+# Never leave a machine without a way in, or with a splash in front of it.
 OnFailure=getty@tty1.service plymouth-quit.service
 StartLimitIntervalSec=30
 StartLimitBurst=5
@@ -1515,15 +1543,17 @@ StartLimitBurst=5
 [Service]
 Type=notify
 ExecStart=/usr/lib/mrrp/mrrpd
+# Reads the configuration again. Sessions, and a login screen in use, stay.
 ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=always
 RestartSec=0
 # Restart without passing through "failed", so OnFailure= fires only when Mrrp gives up.
 RestartMode=direct
-# Sessions survive a restart: their sockets are kept by systemd.
+KillMode=mixed
+# Mrrp leaves its ends of the sessions' sockets with systemd, also while it is
+# stopped, so that the next one can go on with them.
 FileDescriptorStoreMax=64
 FileDescriptorStorePreserve=yes
-KillMode=mixed
 # For pam_systemd_loadkey and autologin on encrypted disks.
 KeyringMode=inherit
 StateDirectory=mrrp
@@ -1571,12 +1601,13 @@ The monitor must give up DRM master right after opening the card (`DRM_IOCTL_DRO
 | `wrong-password` | The message appears within 50 ms, the next attempt waits for PAM's delay, `pam_faillock` has one record |
 | `abandon` | Choosing another user ends the first worker and leaves no `pam_faillock` record |
 | `exit-at-once`, `crash-late` | The login screen is back and says why |
-| `logout`, `switch-user`, `log-in-again` | The right VT is in front, the greeter comes and goes |
+| `logout`, `log-in-again` | The right VT is in front, the greeter comes and goes |
+| `switch-user` | Two users have a desktop each. `mrrp switch` goes to the login screen and to either of them, only for those who may. `mrrp status` shows each user their own session. A login screen that nobody needs leaves after `idle_exit` |
 | `autologin` | The desktop is there without a password, once, or after each logout too |
 | `broken-config` | The login screen, the journal and `mrrp check` say where the mistakes are, and logging in works |
 | `root` | Root stays out, unless `users.allow_root` says otherwise |
-| `daemon-kill`, `daemon-restart`, `daemon-stop-start` | The session never notices, and its later end is still seen |
-| `worker-kill` | The desktop goes on, and the login screen comes when it ends |
+| `daemon-kill`, `daemon-restart`, `daemon-stop-start` | The session never notices, twice in a row, and its later end is still seen. `daemon-kill` and `worker-kill` do the same to a session that has only just started, or only just drawn something |
+| `worker-kill` | The desktop goes on, also when the daemon is killed after the worker, and the login screen comes when it ends |
 | `broken-service` | A text login on tty1 after five failures |
 | `graphical-login` | The first frame of the graphical login screen comes within 400 ms of its start. A wrong password, a right one, a session that ends at once and a logout each leave it ready for the next login |
 | `accent` | A password with a dead key and a Latin-9 keyboard (`pêche`) is accepted |
@@ -1823,8 +1854,13 @@ The login screen now leaves after its work, and nothing can take a session down 
 
 **Watch out**
 
+- Nothing had to be trimmed for the budget: the worker has dropped its conversation and called `malloc_trim(0)` since M1. `cargo xtask memory` is there so that it stays this way.
 - systemd closes a stored socket when the other end is gone, so a worker that has finished cleans up after itself.
 - Keep the messages between daemon and worker stable. An upgraded daemon will meet workers started by the old one.
+- systemd would close a stored pidfd as well, as soon as its process has ended, and the next daemon would never learn of it. `FDPOLL=0` keeps it.
+- logind lists a session whose worker was killed as `closing`, and starts another one at the next login. For somebody who comes back, the daemon's own list counts.
+- The seat's property test runs 2,000 cases each time, which is too few for a rare order of events. After a change to the seat, run millions, with a release build: `PROPTEST_CASES=1000000 cargo test --release -p mrrp-core seat::` takes a few minutes. That found a login screen that was sent away because of a worker that hung at the end of its session.
+- `runuser` and `su` need files in `/etc/pam.d` as well. Without them they fail before they start anything, which a scenario that expects a refusal may take for one.
 
 ### M7 · Daily driver
 

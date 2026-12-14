@@ -14,7 +14,10 @@ use rustix::process::{Pid, Signal, kill_process};
 use crate::graphical::{self, REACTION};
 use crate::keyboard::{M, SUPER};
 use crate::picture::{DESKTOP, GREETER, Monitor};
-use crate::seat::{LOGIN_VT, PASSWORD, PATIENCE, Seat, no_user_session, processes, run as command, wait_for, workers};
+use crate::seat::{
+    LOGIN_VT, PASSWORD, PATIENCE, Seat, main_process, no_user_session, parent, processes, wait_for, wait_for_some,
+    workers,
+};
 
 /// Longer than the kernel and logind take for anything, and longer than the
 /// daemon waits for the login screen's farewell.
@@ -47,7 +50,7 @@ enum Step {
     Switched,
     Started,
     Drawn,
-    /// The login screen makes room for the next one.
+    /// The login screen leaves.
     Settled,
     /// The key that ends the desktop has been pressed.
     Leaving,
@@ -96,8 +99,13 @@ pub fn run() -> Result<()> {
     }
     for step in LOGOUT {
         for who in EVERYBODY {
-            // It has just ended.
-            if who == Who::Desktop && step != Step::Leaving {
+            let is_there = match who {
+                Who::Desktop => step == Step::Leaving,
+                // Nobody needs it before the desktop has ended.
+                Who::Greeter | Who::GreetersWorker => step == Step::Back,
+                _ => true,
+            };
+            if !is_there {
                 continue;
             }
             stall_logout(&seat, &monitor, who, step).with_context(|| format!("{who:?} stopped when {step:?}"))?;
@@ -131,17 +139,27 @@ fn stall_login(seat: &Seat, monitor: &Monitor, who: Who, step: Step) -> Result<(
 
 /// The login screen comes later, and can be used.
 fn stall_logout(seat: &Seat, monitor: &Monitor, who: Who, step: Step) -> Result<()> {
-    let greeter = graphical::greeter()?;
     let people = People::find()?;
     graphical::log_in_and_watch(seat, monitor)?;
-    wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
-    let people = People { worker: people.worker, ..People::find()? };
+    wait_for("the login screen is gone", graphical::is_gone)?;
     let journal = Journal::follow()?;
-    if step == Step::Ended {
-        stop_before_the_switch(seat, &people, who, &journal)?;
-    } else {
-        seat.keyboard.press(&[SUPER, M])?;
-        stop(people.process(who)?, &journal, step)?;
+    match who {
+        _ if step == Step::Ended => stop_before_the_switch(seat, &people, who, &journal)?,
+        // This one has only just started.
+        Who::Greeter | Who::GreetersWorker => {
+            seat.keyboard.press(&[SUPER, M])?;
+            journal.wait_for(step)?;
+            let new_worker = || Ok(workers()?.into_iter().find(|worker| *worker != people.worker));
+            let new_greeter = || Ok(graphical::greeters()?.first().copied());
+            pause(match who {
+                Who::Greeter => wait_for_some("there is a new login screen", new_greeter)?,
+                _ => wait_for_some("it has a worker", new_worker)?,
+            })?;
+        }
+        _ => {
+            seat.keyboard.press(&[SUPER, M])?;
+            stop(people.process(who)?, &journal, step)?;
+        }
     }
     leave(seat, monitor)
 }
@@ -188,6 +206,10 @@ fn stop(process: Option<u32>, journal: &Journal, step: Step) -> Result<()> {
         None if step == Step::Started => started(&line)?,
         None => desktop()?,
     };
+    pause(process)
+}
+
+fn pause(process: u32) -> Result<()> {
     send(process, Signal::STOP)?;
     thread::sleep(STALL);
     send(process, Signal::CONT)
@@ -232,7 +254,7 @@ impl People {
         let greeters_worker = parent(greeter)?;
         // The one that asks for the next password. It has come last.
         let find_worker = || Ok(workers()?.into_iter().filter(|worker| *worker > greeters_worker).max());
-        let worker = crate::seat::wait_for_some("a worker asks for a password", find_worker)?;
+        let worker = wait_for_some("a worker asks for a password", find_worker)?;
         Ok(Self {
             daemon: main_process("mrrp.service")?,
             worker,
@@ -253,17 +275,6 @@ impl People {
             Who::Desktop => return Ok(None),
         }))
     }
-}
-
-fn parent(process: u32) -> Result<u32> {
-    let status = fs::read_to_string(format!("/proc/{process}/status"))?;
-    let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
-    parent.and_then(|parent| parent.trim().parse().ok()).context("a process without a parent")
-}
-
-fn main_process(unit: &str) -> Result<u32> {
-    let number = command("systemctl", &["show", "--property=MainPID", "--value", unit])?;
-    number.trim().parse().with_context(|| format!("{unit} does not run"))
 }
 
 /// Where journald sends a copy of each line at once, as `/etc/systemd/journald.conf`

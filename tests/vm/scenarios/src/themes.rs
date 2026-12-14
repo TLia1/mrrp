@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
 
-use crate::graphical::{count, greeter, is_replaced, log_in, log_out, ready, start};
+use crate::graphical::{count, greeter, is_gone, is_replaced, log_in, log_out, ready, start};
 use crate::keyboard::{ALT, BACKSPACE, CTRL};
 use crate::seat::{Seat, configure, configure_desktop, processes, run, wait_for, wait_longer};
 
@@ -66,11 +66,11 @@ pub fn themes() -> Result<()> {
     ensure!(processes(&WITH_DEFAULT_THEME)? == [default]);
     log_in(&seat)?;
     println!("ok: Ctrl+Alt+Backspace brings the default theme, and that lets the user in");
-    wait_for("the login screen is replaced", || is_replaced(default))?;
-    ensure!(processes(&WITH_DEFAULT_THEME)?.is_empty(), "the next one has the default theme too");
-    wait_for("it has its theme", || Ok(count("the theme is side-panel")? == 2))?;
-    println!("ok: the next login screen has its theme again");
+    wait_for("the login screen is gone", is_gone)?;
     log_out(&seat)?;
+    wait_for("the next one has its theme", || Ok(count("the theme is side-panel")? == 2))?;
+    ensure!(processes(&WITH_DEFAULT_THEME)?.is_empty(), "the next one has the default theme too");
+    println!("ok: the next login screen has its theme again");
 
     let mrrp = |arguments: &[&str]| run("/share/bin/mrrp", &[&["theme"], arguments].concat());
     ensure!(mrrp(&["apply", "not-there"]).is_err(), "`mrrp theme apply` takes any theme");
@@ -101,10 +101,11 @@ pub fn broken() -> Result<()> {
             None => start()?,
             Some(seat) => {
                 let before = greeter()?;
+                // Before the next one can have written anything.
+                let ready = count("ready after ")?;
                 run("systemctl", &["restart", "mrrp.service"])?;
                 wait_for("another login screen", || is_replaced(before))?;
-                let ready = count("ready after ")?;
-                wait_for("it is ready", || Ok(count("ready after ")? > ready || journal_ends_ready()?))?;
+                wait_for("it is ready", || Ok(count("ready after ")? > ready))?;
                 seat
             }
         };
@@ -146,9 +147,10 @@ pub fn frozen() -> Result<()> {
     wait_for("the other theme is there", || Ok(is_replaced(before)? && count("the theme is freezes")? == 1))?;
     wait_for("it is ready", journal_ends_ready)?;
     std::thread::sleep(crate::graphical::REACTION);
+    let ready = count("ready after ")?;
     seat.keyboard.type_text("x")?;
     let took = wait_longer(LIMIT, "the default theme takes over", || Ok(!processes(&WITH_DEFAULT_THEME)?.is_empty()))?;
-    wait_for("it is ready", journal_ends_ready)?;
+    wait_for("it is ready", || Ok(count("ready after ")? > ready))?;
     println!("ok: one that stops when somebody types is replaced after {:.1} s", took.as_secs_f32());
     log_in(&seat)?;
     println!("ok: the user gets in");

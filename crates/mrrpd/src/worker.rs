@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -14,9 +15,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use mrrp_core::config::{Config, Environment};
 use mrrp_core::message::{
-    Answer, FromWorker, GreeterKind, Job, Login, Program, Prompt, Running, ToWorker, VERSION, Wanted,
+    Answer, FromWorker, GreeterKind, Here, Job, Login, Program, Prompt, Running, SessionState, ToWorker, VERSION,
+    Wanted,
 };
-use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session};
+use mrrp_core::session::{self, DEFAULT_PATH, Kind, Locale, Session, SessionId};
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::pam::{self, Account, Question, Transaction};
 use mrrp_sys::poller::{Interest, Poller};
@@ -60,6 +62,13 @@ fn neighbour(name: &str) -> io::Result<PathBuf> {
 /// How often a VT that logind resets at the same time is looked at.
 const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
+/// systemd keeps the daemon's end of the socket, so a worker does not notice
+/// when the daemon is gone for good. After this long without a word it goes
+/// on alone: with a session that is open and waits for its VT, and with one
+/// that has ended.
+const GO_LIMIT: Duration = Duration::from_secs(30);
+const RELEASE_LIMIT: Duration = Duration::from_secs(10);
+
 /// The longest line of a session's log that is shown, in bytes.
 const LOG_LINE: usize = 300;
 
@@ -100,6 +109,10 @@ enum Wake {
 struct Worker {
     daemon: Channel<FromWorker, ToWorker>,
     daemon_gone: bool,
+    /// What to say to a daemon that has not seen this session begin.
+    here: Option<Here>,
+    /// Of the desktop, while it runs.
+    program: Option<OwnedFd>,
     /// Also the kernel's questions about this process's VT.
     signals: Signals,
     poller: Poller,
@@ -117,7 +130,7 @@ impl Worker {
         let poller = Poller::new()?;
         poller.add(&daemon, Interest::Read, DAEMON)?;
         poller.add(&signals, Interest::Read, SIGNALS)?;
-        Ok(Self { daemon, daemon_gone: false, signals, poller })
+        Ok(Self { daemon, daemon_gone: false, here: None, program: None, signals, poller })
     }
 
     /// Runs a user's login, from the first question to the logout. Without a
@@ -156,8 +169,8 @@ impl Worker {
         drop(greeter);
 
         let running = running_session(&user);
-        let id = if let Desktop::Session(session) = &desktop { Some(session.id.clone()) } else { None };
-        self.tell(&FromWorker::Accepted { user: user.name.clone(), session: id, running });
+        let (name, uid, id) = (user.name.clone(), user.uid, desktop.id());
+        self.tell(&FromWorker::Accepted { user: name, uid, session: id, running });
         let vt = loop {
             match self.wait(None)? {
                 Wake::Daemon(ToWorker::OpenSession { vt }) => break vt,
@@ -174,7 +187,18 @@ impl Worker {
             ownership::give_back(&vt);
             return self.fail(e);
         }
-        self.tell(&FromWorker::SessionOpen);
+        let here = Here {
+            version: VERSION,
+            process: std::process::id(),
+            user: user.name.clone(),
+            uid: user.uid,
+            session: desktop.id(),
+            id: variable(&mut pam, "XDG_SESSION_ID"),
+            vt: vt.number(),
+            state: SessionState::Waiting,
+        };
+        self.tell(&FromWorker::SessionOpen { id: here.id.clone() });
+        self.here = Some(here);
         if !self.wait_for_go(&vt)? {
             log!("the session is closed again, it never came to the front");
             self.close(pam, &vt);
@@ -185,6 +209,8 @@ impl Worker {
         let how = match start_session(&desktop, login, &user, &mut pam, &vt) {
             Ok(mut child) => {
                 log!("{} runs as process {} on VT {}", desktop.described(), child.id(), vt.number());
+                self.set_state(SessionState::Running);
+                self.say_started(&child)?;
                 process::release_memory();
                 self.wait_for_end(&mut child, Some(&vt))?
             }
@@ -192,6 +218,8 @@ impl Worker {
         };
         log!("the session has ended: {how}");
         // First of all, so that the daemon can bring the login screen back.
+        self.program = None;
+        self.set_state(SessionState::Ended);
         self.tell(&FromWorker::Ended { how });
         let vt = hold_vt(vt.number())?;
         let explain = self.wait_for_release(&vt)?;
@@ -251,7 +279,10 @@ impl Worker {
         let how = match process::spawn_as(command, setup) {
             // Without this process's copy of the socket the daemon sees
             // when the greeter is gone. It went with the command.
-            Ok(mut child) => self.wait_for_end(&mut child, None)?,
+            Ok(mut child) => {
+                self.say_started(&child)?;
+                self.wait_for_end(&mut child, None)?
+            }
             Err(e) => format!("it did not start: {e}"),
         };
         self.tell(&FromWorker::Ended { how });
@@ -303,12 +334,42 @@ impl Worker {
         }
     }
 
+    /// Gives the daemon a way to notice the end of a program that this worker
+    /// does not live to see.
+    fn say_started(&mut self, child: &Child) -> io::Result<()> {
+        let program = process::pidfd(child)?;
+        if let Err(e) = self.daemon.send_with(&FromWorker::Started, Some(program.as_fd())) {
+            log!("telling the daemon: {e}");
+        }
+        self.program = Some(program);
+        Ok(())
+    }
+
+    fn set_state(&mut self, state: SessionState) {
+        if let Some(here) = &mut self.here {
+            here.state = state;
+        }
+    }
+
+    /// Answers a daemon that has taken this worker over from another one.
+    fn introduce(&self) {
+        // Before there is a session, the daemon has not asked systemd to
+        // keep anything.
+        let Some(here) = &self.here else { return };
+        let program = self.program.as_ref().map(AsFd::as_fd);
+        match self.daemon.send_with(&FromWorker::Here(here.clone()), program) {
+            Ok(()) => log!("the daemon is another one now"),
+            Err(e) => log!("telling the new daemon: {e}"),
+        }
+    }
+
     /// Waits until the VT is in front. False if that will not happen.
     fn wait_for_go(&mut self, vt: &Vt) -> io::Result<bool> {
+        let limit = Instant::now() + GO_LIMIT;
         loop {
-            match self.wait(None)? {
+            match self.wait(Some(limit))? {
                 Wake::Daemon(ToWorker::Go) => return Ok(true),
-                Wake::Daemon(ToWorker::Release { .. }) | Wake::DaemonGone => return Ok(false),
+                Wake::Daemon(ToWorker::Release { .. }) | Wake::DaemonGone | Wake::Time => return Ok(false),
                 Wake::Signal(signals::TERMINATE | signals::HANG_UP) => return Ok(false),
                 Wake::Signal(signal) => ownership::answer(vt, signal),
                 _ => {}
@@ -341,7 +402,8 @@ impl Worker {
     /// Answers for the VT of an ended session until it is in the background.
     /// Returns whether somebody wants to know why it has ended.
     fn wait_for_release(&mut self, vt: &Vt) -> io::Result<bool> {
-        while !self.daemon_gone {
+        let limit = Instant::now() + RELEASE_LIMIT;
+        while !self.daemon_gone && Instant::now() < limit {
             match self.wait(Some(Instant::now() + LOOK_AGAIN))? {
                 Wake::Daemon(ToWorker::Release { explain }) => return Ok(explain),
                 Wake::Signal(signals::TERMINATE | signals::HANG_UP) => return Ok(false),
@@ -382,6 +444,7 @@ impl Worker {
             }
             if ready.contains(&DAEMON) {
                 match self.daemon.try_receive() {
+                    Ok(Received::Message(ToWorker::WhoAreYou, _)) => self.introduce(),
                     Ok(Received::Message(message, _)) => return Ok(Wake::Daemon(message)),
                     Ok(Received::Nothing) => {}
                     Ok(Received::Closed) | Err(_) => {
@@ -416,6 +479,13 @@ enum Desktop {
 }
 
 impl Desktop {
+    fn id(&self) -> Option<SessionId> {
+        match self {
+            Self::Session(session) => Some(session.id.clone()),
+            Self::Program(_) => None,
+        }
+    }
+
     /// For `XDG_SESSION_DESKTOP`.
     fn name(&self) -> Option<&str> {
         match self {
@@ -546,7 +616,11 @@ fn ask_through(greeter: &Greeter) -> pam::Converse {
             return None;
         }
         match sent.and_then(|()| greeter.receive()) {
-            Ok(Some((Answer(secret), _))) => Some(secret.into_inner()),
+            Ok(Some((Answer(secret), _))) => {
+                // What follows is the time that somebody waits, see `mrrp log`.
+                log!("PAM has an answer");
+                Some(secret.into_inner())
+            }
             _ => process::exit_now(0),
         }
     })
@@ -586,6 +660,11 @@ fn open_session(pam: &mut Transaction, user: &User, seat: &Seat<'_>) -> Result<(
     pam.open_session().map_err(|e| format!("opening a session for {}: {e}", user.name))?;
     log!("session of {} opened on VT {number} in {} ms", user.name, start.elapsed().as_millis());
     Ok(())
+}
+
+/// What PAM's modules have set for the session.
+fn variable(pam: &mut Transaction, name: &str) -> Option<String> {
+    pam.variables().into_iter().find(|(other, _)| other == name)?.1.into_string().ok()
 }
 
 /// Starts the session by way of `mrrp-exec`, which runs as the user and

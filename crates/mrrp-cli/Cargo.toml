@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 mrrp-core.workspace = true
+mrrp-sys.workspace = true
 mrrp-theme.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

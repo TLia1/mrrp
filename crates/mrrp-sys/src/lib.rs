@@ -11,6 +11,7 @@ pub mod login_screen;
 pub mod pam;
 pub mod poller;
 pub mod process;
+pub mod service;
 pub mod signals;
 pub mod socket;
 pub mod terminal;

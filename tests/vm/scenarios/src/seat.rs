@@ -211,8 +211,27 @@ pub fn greeters() -> Result<Vec<u32>> {
     processes(&["mrrpd", "text-greeter"])
 }
 
+/// Whether there is a text greeter that waits for a name, and not only what
+/// one has left on its VT.
+pub fn has_login_screen() -> Result<bool> {
+    Ok(greeters()?.len() == 1 && asks_for_name()?)
+}
+
 pub fn workers() -> Result<Vec<u32>> {
     processes(&["mrrpd", "worker"])
+}
+
+pub fn parent(process: u32) -> Result<u32> {
+    let status = fs::read_to_string(format!("/proc/{process}/status"))?;
+    let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"));
+    parent.and_then(|parent| parent.trim().parse().ok()).context("a process without a parent")
+}
+
+/// The process that a service runs as.
+pub fn main_process(unit: &str) -> Result<u32> {
+    let number = run("systemctl", &["show", "--property=MainPID", "--value", unit])?;
+    let number = number.trim().parse().ok().filter(|number| *number != 0);
+    number.with_context(|| format!("{unit} does not run"))
 }
 
 /// How many wrong passwords `pam_faillock` has on record for the test user.
@@ -251,9 +270,7 @@ pub fn asks_for_name() -> Result<bool> {
 pub fn restart_mrrp() -> Result<()> {
     let before = greeters()?;
     run("systemctl", &["restart", "mrrp.service"])?;
-    wait_for("there is a new login screen", || {
-        Ok(!greeters()?.iter().any(|greeter| before.contains(greeter)) && asks_for_name()?)
-    })?;
+    wait_for("there is a new login screen", || Ok(greeters()? != before && has_login_screen()?))?;
     Ok(())
 }
 

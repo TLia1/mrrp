@@ -1,19 +1,23 @@
-//! Pairs of connected sockets that carry whole messages, and with a message
-//! at most one descriptor. They have no name, so there is nothing on disk
-//! to connect to.
+//! Sockets that carry whole messages, and with a message at most one
+//! descriptor. Mrrp's processes get theirs in pairs that have no name, so
+//! there is nothing on disk to connect to. Only a [`Listener`] has one.
 
+use std::fs::{self, Permissions};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 
 use rustix::event::PollFlags;
 use rustix::io::Errno;
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, sendmsg, socketpair,
+    SendAncillaryMessage, SendFlags, SocketAddrUnix, SocketFlags, SocketType, accept_with, bind, connect, listen,
+    recvmsg, sendmsg, socket_with, socketpair, sockopt,
 };
 
-/// One end of a `SOCK_SEQPACKET` pair.
+/// One end of a `SOCK_SEQPACKET` connection.
 #[derive(Debug)]
 pub struct Socket {
     fd: OwnedFd,
@@ -35,6 +39,13 @@ impl Socket {
     pub fn pair() -> io::Result<(Self, Self)> {
         let (a, b) = socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
         Ok((Self { fd: a }, Self { fd: b }))
+    }
+
+    /// Connects to the [`Listener`] at `path`.
+    pub fn connect(path: &Path) -> io::Result<Self> {
+        let fd = socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None)?;
+        connect(&fd, &SocketAddrUnix::new(path)?)?;
+        Ok(Self { fd })
     }
 
     /// Sends one message. Never waits: if the other end has stopped reading
@@ -114,6 +125,50 @@ impl From<Socket> for OwnedFd {
     }
 }
 
+/// Waits for others to connect.
+#[derive(Debug)]
+pub struct Listener {
+    fd: OwnedFd,
+}
+
+/// How many may wait until the listener gets round to them.
+const BACKLOG: i32 = 16;
+
+impl Listener {
+    /// Listens at `path`, in the place of whoever did before. Everybody may
+    /// connect, and [`Self::accept`] says who does.
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        let fd = socket_with(AddressFamily::UNIX, SocketType::SEQPACKET, flags, None)?;
+        match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        bind(&fd, &SocketAddrUnix::new(path)?)?;
+        fs::set_permissions(path, Permissions::from_mode(0o666))?;
+        listen(&fd, BACKLOG)?;
+        Ok(Self { fd })
+    }
+
+    /// The next one who has connected, and which user the kernel says that
+    /// is. Never waits: None if nobody is there, or nobody any more.
+    pub fn accept(&self) -> io::Result<Option<(Socket, u32)>> {
+        let fd = match accept_with(&self.fd, SocketFlags::CLOEXEC) {
+            Ok(fd) => fd,
+            Err(Errno::AGAIN | Errno::INTR | Errno::CONNABORTED) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let uid = sockopt::socket_peercred(&fd)?.uid.as_raw();
+        Ok(Some((Socket { fd }, uid)))
+    }
+}
+
+impl AsFd for Listener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +208,22 @@ mod tests {
         a.send(&[7; 17], None).unwrap();
         assert!(b.receive(&mut [0; 16]).is_err());
         assert!(a.send(b"", None).is_err());
+    }
+
+    #[test]
+    fn a_listener_knows_who_connects() {
+        let path = std::env::temp_dir().join(format!("mrrp-listener-{}", std::process::id()));
+        assert!(Socket::connect(&path).is_err());
+        drop(Listener::bind(&path).unwrap());
+        // What the one before has left there is no obstacle.
+        let listener = Listener::bind(&path).unwrap();
+        assert!(listener.accept().unwrap().is_none());
+        let caller = Socket::connect(&path).unwrap();
+        let (accepted, uid) = listener.accept().unwrap().unwrap();
+        assert_eq!(uid, rustix::process::getuid().as_raw());
+        caller.send(b"hello", None).unwrap();
+        assert!(matches!(accepted.receive(&mut [0; 16]).unwrap(), Incoming::Message(5, None)));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

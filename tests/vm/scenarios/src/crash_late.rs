@@ -39,7 +39,7 @@ pub fn run() -> Result<()> {
 
     graphical::log_in(&seat)?;
     let start = Instant::now();
-    wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
+    wait_for("the login screen is gone", graphical::is_gone)?;
     monitor.expect_no_gap(start)?;
     println!("ok: the next login works");
     Ok(())

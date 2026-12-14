@@ -5,8 +5,16 @@ use std::fs;
 use std::process::Command;
 
 use anyhow::{Result, ensure};
+use mrrp_sys::vt::{Vt, switch_to};
 
-use crate::seat::{Seat, configure, configure_desktop, console_text, greeters, run as command, wait_for};
+use crate::logout::log_in_and_settle;
+use crate::seat::{
+    LOGIN_VT, PATIENCE, Seat, configure, configure_desktop, console_text, greeters, has_login_screen, run as command,
+    wait_for,
+};
+
+/// A text login. Nobody is logged in there.
+const OTHER_VT: u32 = 5;
 
 pub fn run() -> Result<()> {
     configure_desktop()?;
@@ -35,19 +43,24 @@ pub fn run() -> Result<()> {
     }
     println!("ok: the journal and `mrrp check` have all of them");
 
-    let greeter = greeters()?;
-    seat.log_in()?;
+    log_in_and_settle(&seat)?;
     println!("ok: logging in works all the same");
 
-    wait_for("a login screen waits in the background", || {
-        Ok(greeters()? != greeter && console_text()?.contains("mrrp.toml:2:11"))
+    let console = Vt::console()?;
+    switch_to(&console, LOGIN_VT, PATIENCE)?;
+    wait_for("the next login screen complains too", || {
+        Ok(has_login_screen()? && console_text()?.contains("mrrp.toml:2:11"))
     })?;
+    switch_to(&console, OTHER_VT, PATIENCE)?;
     fs::remove_file("/etc/mrrp/conf.d/10-broken.toml")?;
     configure("[users]\nmin_uid = 1000\n")?;
     command("systemctl", &["reload", "mrrp.service"])?;
-    wait_for("the login screen has nothing to complain about", || {
+    // One that nobody sees makes room for one that has read it.
+    wait_for("the login screen is gone", || Ok(greeters()?.is_empty()))?;
+    switch_to(&console, LOGIN_VT, PATIENCE)?;
+    wait_for("the next one has nothing to complain about", || {
         let text = console_text()?;
-        Ok(text.contains("Name [tester]:") && !text.contains("mrrp.toml"))
+        Ok(has_login_screen()? && text.contains("Name [tester]:") && !text.contains("mrrp.toml"))
     })?;
     println!("ok: a reload is enough to correct it");
     Ok(())

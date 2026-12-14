@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask vm     [--shell] [--window] [--gpu] [--theme NAME]
 //! cargo xtask test   [SCENARIO…]
+//! cargo xtask memory
 //! cargo xtask golden [--update]
 //! cargo xtask lint
 //! cargo xtask deps
@@ -36,6 +37,11 @@ enum Cli {
     ///
     /// Each leaves its files in a folder of its own in target/vm/test.
     Test(TestArgs),
+    /// Measure Mrrp's memory in the VM, and compare it with the budget.
+    ///
+    /// Once while somebody is logged in, and then over 200 logins, which
+    /// takes several minutes.
+    Memory,
     /// Draw the bundled themes and compare them with the pictures in tests/golden.
     ///
     /// What was drawn is in target/golden.
@@ -77,6 +83,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse() {
         Cli::Vm(args) => vm::run(&args),
         Cli::Test(args) => scenarios::run(&args.scenarios),
+        Cli::Memory => scenarios::run_memory(),
         Cli::Golden { update } => golden::run(update),
         Cli::Lint => lint(),
         Cli::Deps => deps::check(),

@@ -21,6 +21,7 @@ pub const ALL: &[&str] = &[
     "abandon",
     "exit-at-once",
     "logout",
+    "switch-user",
     "log-in-again",
     "autologin",
     "broken-config",
@@ -47,9 +48,16 @@ pub const ALL: &[&str] = &[
     "plymouth-text",
     "plymouth-hanging",
     "plymouth-early",
+    "daemon-kill",
+    "daemon-restart",
+    "daemon-stop-start",
+    "worker-kill",
     "stall",
     "hundred-logins",
 ];
+
+/// Those that measure: `cargo xtask memory`.
+const MEMORY: &[&str] = &["memory", "memory-growth"];
 
 /// What a scenario needs, if it is not like most.
 struct Needs {
@@ -63,6 +71,7 @@ struct Needs {
 impl Needs {
     fn of(name: &str) -> Self {
         let minutes = match name {
+            "memory-growth" => 15,
             "stall" | "hundred-logins" => 10,
             "hanging-greeter" | "frozen-theme" => 2,
             _ => 1,
@@ -87,9 +96,19 @@ const LATE_SPLASH: (&str, &str) = ("plymouth/plymouthd.conf", "[Daemon]\nShowDel
 const REST: Duration = Duration::from_secs(30);
 
 pub fn run(wanted: &[String]) -> Result<()> {
-    let wanted: Vec<&str> = if wanted.is_empty() { ALL.to_vec() } else { wanted.iter().map(String::as_str).collect() };
+    if wanted.is_empty() {
+        return run_each(ALL);
+    }
+    run_each(&wanted.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+pub fn run_memory() -> Result<()> {
+    run_each(MEMORY)
+}
+
+fn run_each(wanted: &[&str]) -> Result<()> {
     let mut failed = Vec::new();
-    for &name in &wanted {
+    for &name in wanted {
         let dir = target_dir().join("vm/test").join(name);
         match run_one(name, &dir) {
             Ok(took) => eprintln!("xtask: {name} passed, {:.1} s with the boot", took.as_secs_f32()),

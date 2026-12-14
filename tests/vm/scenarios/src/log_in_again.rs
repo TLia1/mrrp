@@ -9,7 +9,7 @@ use mrrp_sys::vt::{Vt, switch_to};
 
 use crate::logout::log_in_and_settle;
 use crate::seat::{
-    LOGIN_VT, PASSWORD, PATIENCE, Seat, USER, asks_for_name, configure, configure_desktop, greeters, processes,
+    LOGIN_VT, PASSWORD, PATIENCE, Seat, USER, configure, configure_desktop, greeters, has_login_screen, processes,
     run as command, sessions, user_session, wait_for, wait_for_some, workers,
 };
 
@@ -18,7 +18,7 @@ const SIGNALS: &str = "/run/unlock-signals";
 pub fn run() -> Result<()> {
     configure_desktop()?;
     let seat = Seat::start()?;
-    let session = log_in_and_settle(&seat, &greeters()?)?;
+    let session = log_in_and_settle(&seat)?;
 
     // A desktop unlocks its screen when logind tells it to.
     let matches = "type='signal',interface='org.freedesktop.login1.Session',member='Unlock'";
@@ -31,8 +31,8 @@ pub fn run() -> Result<()> {
         .spawn()?;
     wait_for("the monitor listens", || Ok(fs::read_to_string(SIGNALS)?.contains("Monitoring")))?;
 
-    let greeter = greeters()?;
     switch_to(&Vt::console()?, LOGIN_VT, PATIENCE)?;
+    wait_for("the login screen asks for a name", has_login_screen)?;
     seat.keyboard.type_text(&format!("{USER}\n{PASSWORD}\n"))?;
     seat.wait_for_front(session.vt()?)?;
     let again = wait_for_some("the session is active again", user_session)?;
@@ -47,19 +47,14 @@ pub fn run() -> Result<()> {
     monitor.kill()?;
     monitor.wait()?;
 
-    wait_for("the login screen is replaced", || {
-        let now = greeters()?;
-        Ok(now.len() == 1 && now != greeter && asks_for_name()?)
-    })?;
-    // One for the login screen, one for the session.
-    wait_for("the worker that asked for the password is gone", || Ok(workers()?.len() == 2))?;
-    println!("ok: the login screen is a new one, and nobody else is left");
+    wait_for("the login screen is gone", || Ok(greeters()?.is_empty()))?;
+    wait_for("the worker that asked for the password is gone", || Ok(workers()?.len() == 1))?;
+    println!("ok: nobody is left but the session's worker");
 
     configure("[sessions]\nreuse = false\n")?;
     command("systemctl", &["reload", "mrrp.service"])?;
-    let replaced = greeters()?;
-    wait_for("the login screen goes by the new rules", || Ok(greeters()? != replaced && asks_for_name()?))?;
     switch_to(&Vt::console()?, LOGIN_VT, PATIENCE)?;
+    wait_for("the login screen asks for a name", has_login_screen)?;
     seat.keyboard.type_text(&format!("{USER}\n{PASSWORD}\n"))?;
     let second = wait_for_some("there is another session", || Ok(user_session()?.filter(|s| s.id() != session.id())))?;
     ensure!(second.vt()? != session.vt()?, "both are on the same VT");

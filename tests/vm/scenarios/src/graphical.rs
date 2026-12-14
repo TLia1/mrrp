@@ -47,8 +47,8 @@ pub fn login() -> Result<()> {
     let session = log_in(&seat)?;
     println!("ok: the login screen still takes one after a session that was too short");
 
-    wait_for("the login screen is replaced", || is_replaced(first))?;
-    ensure!(seat.active.get()? == session.vt()?, "the new login screen came to the front");
+    wait_for("the login screen is gone", is_gone)?;
+    ensure!(seat.active.get()? == session.vt()?, "it has taken the front with it");
     log_out(&seat)?;
     wait_for("the new login screen is ready", || Ok(ready_lines()? == 2))?;
     log_in(&seat)?;
@@ -262,6 +262,12 @@ pub fn greeter() -> Result<u32> {
         [greeter] => Ok(greeter),
         ref others => bail!("not one graphical greeter, but these: {others:?}"),
     }
+}
+
+/// Whether there is none. Once a session counts as one that works, nobody
+/// needs a login screen.
+pub fn is_gone() -> Result<bool> {
+    Ok(greeters()?.is_empty())
 }
 
 /// Whether there is another one now. In between there is none.

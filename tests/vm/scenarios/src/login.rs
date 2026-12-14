@@ -6,9 +6,10 @@ use std::process::Command;
 use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
+use mrrp_sys::vt::{Display, Vt};
 
 use crate::picture::{DESKTOP, GREETER, Monitor};
-use crate::seat::{USER, configure_desktop, processes, sessions, wait_for};
+use crate::seat::{LOGIN_VT, USER, configure_desktop, processes, sessions, wait_for, workers};
 use crate::{graphical, inside};
 
 pub fn run() -> Result<()> {
@@ -16,7 +17,6 @@ pub fn run() -> Result<()> {
     let monitor = Monitor::start()?;
     let seat = graphical::start()?;
     the_login_screen_has_few_rights()?;
-    let greeter = graphical::greeter()?;
     ensure!(monitor.now()?.is_by(GREETER), "the login screen is not what can be seen: {}", monitor.now()?);
 
     let start = Instant::now();
@@ -50,10 +50,15 @@ pub fn run() -> Result<()> {
     let secret = format!("password={}", crate::seat::PASSWORD);
     ensure!(!journal.contains(&secret), "the password is in the journal");
 
-    // The login screen makes room for a new one when the session has settled.
-    wait_for("the login screen is replaced", || graphical::is_replaced(greeter))?;
-    ensure!(seat.active.get()? == session.vt()?, "the new login screen came to the front");
-    println!("ok: a new login screen waits behind the desktop");
+    wait_for("the login screen is gone", graphical::is_gone)?;
+    wait_for("its worker is gone", || Ok(workers()?.len() == 1))?;
+    ensure!(seat.active.get()? == session.vt()?, "it has taken the front with it");
+    wait_for("its session is closed", || Ok(sessions()?.iter().all(|session| session.get("Name") != "mrrp")))?;
+    // Whoever goes there has to wait for one, and is not to see a console.
+    std::thread::sleep(graphical::REACTION);
+    let vt = Vt::open(LOGIN_VT)?;
+    ensure!(vt.display()? == Display::Graphics && !vt.switches_by_itself()?, "VT {LOGIN_VT} is a console again");
+    println!("ok: the login screen is gone, and Mrrp holds its VT");
 
     ensure!(monitor.now()?.is_by(DESKTOP), "the desktop is not what can be seen: {}", monitor.now()?);
     monitor.expect_no_gap(start)?;

@@ -11,23 +11,23 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 use mrrp_core::config::{Config, PowerAction};
+use mrrp_core::control::{self, Answer, Request, Role, Status};
 use mrrp_core::message::{FromGreeter, FromWorker, GreeterKind, Job, ToGreeter, ToWorker, VERSION};
-use mrrp_core::seat::{Action, Event, Rules, Seat, Start, WorkerId};
+use mrrp_core::seat::{Action, ClientId, Event, Kept, Rules, Seat, Start, WorkerId};
 use mrrp_core::state::{self, State};
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_sys::process::{self, Ending};
 use mrrp_sys::signals::{self, Signals};
-use mrrp_sys::socket::Socket;
+use mrrp_sys::socket::{Listener, Socket};
 use mrrp_sys::vt::{ActiveVt, Vt};
-use mrrp_sys::{During, log};
+use mrrp_sys::{During, log, service};
 
 use crate::ownership;
 
@@ -44,11 +44,22 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 /// The boot splash uses this VT.
 const FIRST_VT: u32 = 1;
 
+/// How many may be connected to the control socket at a time. The oldest has
+/// to make room for the next one: whoever means it has asked by then.
+const MOST_CLIENTS: usize = 16;
+
+/// What systemd keeps for the next daemon goes by these names. It is the
+/// number of its VT that follows the last one.
+const SESSION: &str = "session";
+const GREETER: &str = "greeter";
+const DESKTOP: &str = "desktop-";
+
 /// With `text`, the login screen is never the graphical one.
 pub fn run(vt: u32, text: bool) -> io::Result<()> {
     let mut daemon = Daemon::new(vt, text)?;
+    daemon.take_back()?;
     daemon.tell(Event::Time)?;
-    tell_systemd("READY=1");
+    service::notify("READY=1");
     let result = daemon.run();
     if let Err(e) = &result {
         log!("giving up: {e}");
@@ -66,6 +77,11 @@ struct Daemon {
     signals: Signals,
     poller: Poller,
     workers: BTreeMap<WorkerId, Worker>,
+    /// What they have started, and what goes on without them.
+    programs: BTreeMap<WorkerId, OwnedFd>,
+    /// A login screen that has lost its worker, and how that has ended. It
+    /// would fight with the next one over the VT, so it has to go first.
+    stray_greeter: Option<(WorkerId, String)>,
     /// The login screen, by the worker that runs it.
     greeter: Option<(WorkerId, Channel<ToGreeter, FromGreeter>)>,
     /// The login screen's VT.
@@ -75,29 +91,46 @@ struct Daemon {
     held: Option<Vt>,
     helpers: BTreeMap<u32, Helper>,
     last_helper: u32,
+    /// The control socket.
+    listener: Option<Listener>,
+    clients: BTreeMap<ClientId, Client>,
+    last_client: ClientId,
     /// Set when the seat wants to end.
     outcome: Option<io::Result<()>>,
 }
 
 struct Worker {
-    process: Child,
-    /// Readable when the process has ended.
-    pidfd: OwnedFd,
+    /// None if the daemon before this one has started it.
+    process: Option<Started>,
+    /// Its number, as soon as that is known.
+    id: Option<u32>,
     /// Gone when the worker has closed its end.
     channel: Option<Channel<ToWorker, FromWorker>>,
 }
 
+/// A process that this one has started.
+struct Started {
+    child: Child,
+    /// Readable when it has ended.
+    pidfd: OwnedFd,
+}
+
+/// Somebody on the control socket.
+struct Client {
+    channel: Channel<Answer, Request>,
+    uid: u32,
+}
+
 /// A program that does one thing and ends.
 struct Helper {
-    process: Child,
-    pidfd: OwnedFd,
+    process: Started,
     what: String,
-    answer: Option<Answer>,
+    report: Option<Report>,
 }
 
 /// What the seat wants to hear when a helper is done, by whether it has
 /// worked.
-type Answer = fn(bool) -> Event;
+type Report = fn(bool) -> Event;
 
 /// What the poller has seen. In the order in which it is dealt with, see
 /// [`Event`].
@@ -107,8 +140,12 @@ enum Source {
     Worker(WorkerId),
     Greeter(WorkerId),
     Process(WorkerId),
+    /// What a worker has started, and left behind.
+    Program(WorkerId),
     Helper(u32),
     Signals,
+    Listener,
+    Client(ClientId),
 }
 
 impl Source {
@@ -120,6 +157,9 @@ impl Source {
             Self::Worker(id) => u64::from(id) << 8 | 3,
             Self::Process(id) => u64::from(id) << 8 | 4,
             Self::Helper(id) => u64::from(id) << 8 | 5,
+            Self::Program(id) => u64::from(id) << 8 | 6,
+            Self::Listener => 7,
+            Self::Client(id) => u64::from(id) << 8 | 8,
         }
     }
 
@@ -132,6 +172,9 @@ impl Source {
             3 => Self::Worker(id),
             4 => Self::Process(id),
             5 => Self::Helper(id),
+            6 => Self::Program(id),
+            7 => Self::Listener,
+            8 => Self::Client(id),
             _ => return None,
         })
     }
@@ -154,6 +197,7 @@ impl Daemon {
         let remembered = State::load(Path::new(state::FILE));
         let start = Start { vt, front, text, at_boot: is_first_start(), splash: vt == FIRST_VT };
         let seat = Seat::new(start, rules, remembered, Instant::now());
+        let listener = listen(&poller).inspect_err(|e| log!("listening at {}: {e}", control::SOCKET)).ok();
         Ok(Self {
             seat,
             console,
@@ -162,13 +206,46 @@ impl Daemon {
             signals,
             poller,
             workers: BTreeMap::new(),
+            programs: BTreeMap::new(),
+            stray_greeter: None,
             greeter: None,
             vt,
             held: None,
             helpers: BTreeMap::new(),
             last_helper: 0,
+            listener,
+            clients: BTreeMap::new(),
+            last_client: 0,
             outcome: None,
         })
+    }
+
+    /// Goes on with what the daemon before this one has left with systemd.
+    fn take_back(&mut self) -> io::Result<()> {
+        for (name, fd) in service::take_kept() {
+            let vt = name.strip_prefix(DESKTOP).and_then(|vt| vt.parse().ok());
+            let kept = match (name.as_str(), vt) {
+                (SESSION, _) => Kept::Session,
+                (GREETER, _) => Kept::Greeter,
+                (_, Some(vt)) => Kept::Desktop { vt },
+                _ => {
+                    log!("not knowing what to do with {name:?}, which systemd has kept");
+                    service::forget(&name);
+                    continue;
+                }
+            };
+            log!("taking back: {name}");
+            let id = self.seat.take_back(kept);
+            if let Kept::Desktop { .. } = kept {
+                self.poller.add(&fd, Interest::Read, Source::Program(id).number())?;
+                self.programs.insert(id, fd);
+            } else {
+                let channel: Channel<ToWorker, FromWorker> = Socket::from(fd).into();
+                self.poller.add(&channel, Interest::Read, Source::Worker(id).number())?;
+                self.workers.insert(id, Worker { process: None, id: None, channel: Some(channel) });
+            }
+        }
+        Ok(())
     }
 
     fn run(&mut self) -> io::Result<()> {
@@ -185,8 +262,11 @@ impl Daemon {
                     Source::Worker(id) => self.hear_worker(id)?,
                     Source::Greeter(id) => self.hear_greeter(id)?,
                     Source::Process(id) => self.on_process(id)?,
+                    Source::Program(id) => self.on_program(id)?,
                     Source::Helper(id) => self.on_helper(id)?,
                     Source::Signals => self.on_signal()?,
+                    Source::Listener => self.accept()?,
+                    Source::Client(id) => self.hear_client(id)?,
                 }
             }
             self.tell(Event::Time)?;
@@ -217,7 +297,7 @@ impl Daemon {
                 return Ok(self.ask_splash(args, |_| Event::SplashEnded));
             }
             Action::KillSplash => {
-                let ended: Answer = |_| Event::SplashEnded;
+                let ended: Report = |_| Event::SplashEnded;
                 let args = ["kill", "--signal=KILL", "plymouth-start.service"];
                 if !self.run_helper(SYSTEMCTL, &args, Some(ended)) {
                     return Ok(Some(Event::SplashEnded));
@@ -247,11 +327,23 @@ impl Daemon {
             Action::TellGreeter(message) => self.tell_greeter(&message, None),
             Action::TellWorker(id, message) => self.tell_worker(id, &message),
             Action::Kill(id) => {
-                if let Some(worker) = self.workers.get_mut(&id)
-                    && let Err(e) = worker.process.kill()
+                let process = self.workers.get_mut(&id).and_then(|worker| worker.process.as_mut());
+                if let Some(Started { child, .. }) = process
+                    && let Err(e) = child.kill()
                 {
-                    log!("killing worker {}: {e}", worker.process.id());
+                    log!("killing worker {}: {e}", child.id());
                 }
+            }
+            Action::Keep(id) => {
+                let is_greeter = self.greeter.as_ref().is_some_and(|(greeter, _)| *greeter == id);
+                if let Some(channel) = self.workers.get(&id).and_then(|worker| worker.channel.as_ref()) {
+                    service::keep_socket(if is_greeter { GREETER } else { SESSION }, channel.as_fd());
+                }
+            }
+            Action::KeepDesktop(id, vt) => {
+                let Some(program) = self.programs.get(&id) else { return Ok(Some(Event::DesktopGone(id))) };
+                self.poller.add(program, Interest::Read, Source::Program(id).number())?;
+                service::keep_pidfd(&format!("{DESKTOP}{vt}"), program.as_fd());
             }
             Action::FindVt(id) => {
                 return Ok(Some(Event::Vt(id, self.console.find_free().map_err(|e| e.to_string()))));
@@ -284,6 +376,12 @@ impl Daemon {
                     PowerAction::PowerOff => "poweroff",
                 };
                 self.run_helper(SYSTEMCTL, &[verb], None);
+            }
+            Action::ReadRules => return Ok(Some(Event::Rules(read_rules()))),
+            Action::Answer(client, answer) => self.answer(client, &answer),
+            Action::Report { client, status, workers } => {
+                let status = self.add_processes(status, &workers);
+                self.answer(client, &Answer::Status(status));
             }
             Action::Log(line) => log!("{line}"),
             Action::Exit => self.outcome = Some(Ok(())),
@@ -374,8 +472,8 @@ impl Daemon {
                 Err(e) => {
                     log!("the login screen sent nonsense and has to go: {e}");
                     self.poller.remove(channel)?;
-                    if let Some(worker) = self.workers.get(&id) {
-                        process::terminate(&worker.process)?;
+                    if let Some(Started { child, .. }) = self.workers.get(&id).and_then(|w| w.process.as_ref()) {
+                        process::terminate(child)?;
                     }
                     return Ok(());
                 }
@@ -395,17 +493,19 @@ impl Daemon {
         let (ours, theirs) = Socket::pair()?;
         let mut command = Command::new(process::THIS_PROGRAM);
         command.arg0("mrrpd").arg("worker").stdin(Stdio::null());
-        command.env_remove("NOTIFY_SOCKET");
+        service::hide_from(&mut command);
         process::pass_socket(&mut command, theirs)?;
-        let process = command.spawn().during("starting a worker")?;
+        let child = command.spawn().during("starting a worker")?;
         drop(command);
-        let pidfd = process::pidfd(&process)?;
+        let pidfd = process::pidfd(&child)?;
         let channel: Channel<ToWorker, FromWorker> = ours.into();
         channel.send_with(&ToWorker::Start { version: VERSION, job }, socket.as_ref().map(AsFd::as_fd))?;
 
         self.poller.add(&channel, Interest::Read, Source::Worker(id).number())?;
         self.poller.add(&pidfd, Interest::Read, Source::Process(id).number())?;
-        self.workers.insert(id, Worker { process, pidfd, channel: Some(channel) });
+        let process_id = Some(child.id());
+        let process = Some(Started { child, pidfd });
+        self.workers.insert(id, Worker { process, id: process_id, channel: Some(channel) });
         Ok(())
     }
 
@@ -423,7 +523,13 @@ impl Daemon {
             let Some(worker) = self.workers.get_mut(&id) else { return Ok(()) };
             let Some(channel) = &worker.channel else { return Ok(()) };
             match channel.try_receive() {
-                Ok(Received::Message(message, _)) => {
+                Ok(Received::Message(message, program)) => {
+                    if let FromWorker::Here(here) = &message {
+                        worker.id = Some(here.process);
+                    }
+                    if let Some(program) = program {
+                        self.programs.insert(id, program);
+                    }
                     self.look_at_front()?;
                     self.tell(Event::Worker(id, message))?;
                 }
@@ -434,7 +540,9 @@ impl Daemon {
                     }
                     self.poller.remove(channel)?;
                     worker.channel = None;
-                    return Ok(());
+                    // There is no other sign from one that is nobody's child.
+                    let is_gone = worker.process.is_none();
+                    return if is_gone { self.on_worker_gone(id, "it has hung up".to_owned()) } else { Ok(()) };
                 }
             }
         }
@@ -443,45 +551,148 @@ impl Daemon {
     /// A process has ended: reap it at once. The kernel would go on asking a
     /// zombie before it switches away from its VT.
     fn on_process(&mut self, id: WorkerId) -> io::Result<()> {
-        let Some(worker) = self.workers.get_mut(&id) else { return Ok(()) };
-        let Some(status) = worker.process.try_wait()? else { return Ok(()) };
+        let process = self.workers.get_mut(&id).and_then(|worker| worker.process.as_mut());
+        let Some(Started { child, pidfd }) = process else { return Ok(()) };
+        let Some(status) = child.try_wait()? else { return Ok(()) };
+        self.poller.remove(&*pidfd)?;
         // What it said before it ended.
         self.hear_worker(id)?;
+        self.on_worker_gone(id, Ending(status).to_string())
+    }
+
+    fn on_worker_gone(&mut self, id: WorkerId, how: String) -> io::Result<()> {
         let Some(worker) = self.workers.remove(&id) else { return Ok(()) };
         if let Some(channel) = &worker.channel {
             self.poller.remove(channel)?;
         }
-        self.poller.remove(&worker.pidfd)?;
-        self.greeter.take_if(|(greeter, _)| *greeter == id);
+        if self.greeter.take_if(|(greeter, _)| *greeter == id).is_some()
+            && let Some(program) = self.programs.get(&id).filter(|program| process::id_of(program).is_some())
+        {
+            log!("the login screen has lost its worker, killing it: {how}");
+            self.poller.add(program, Interest::Read, Source::Program(id).number())?;
+            process::kill(program)?;
+            self.stray_greeter = Some((id, how));
+            return Ok(());
+        }
+        self.say_gone(id, how)
+    }
+
+    /// The seat decides whether a desktop is left that has to be watched.
+    fn say_gone(&mut self, id: WorkerId, how: String) -> io::Result<()> {
         self.look_at_front()?;
-        self.tell(Event::Gone(id, Ending(status).to_string()))
+        self.tell(Event::Gone(id, how))?;
+        if !self.seat.has_desktop(id) {
+            self.programs.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// A program has ended whose worker had ended before.
+    fn on_program(&mut self, id: WorkerId) -> io::Result<()> {
+        let Some(program) = self.programs.remove(&id) else { return Ok(()) };
+        self.poller.remove(&program)?;
+        if let Some((_, how)) = self.stray_greeter.take_if(|(greeter, _)| *greeter == id) {
+            return self.say_gone(id, how);
+        }
+        self.look_at_front()?;
+        self.tell(Event::DesktopGone(id))
+    }
+
+    // The control socket
+
+    /// One at a time, so that nobody can keep the daemon busy with it. The
+    /// next one is there when it looks again.
+    fn accept(&mut self) -> io::Result<()> {
+        let Some(listener) = &self.listener else { return Ok(()) };
+        let (socket, uid) = match listener.accept() {
+            Ok(Some(client)) => client,
+            Ok(None) => return Ok(()),
+            // It would say so again and again.
+            Err(e) => {
+                log!("not listening at {} any more: {e}", control::SOCKET);
+                self.listener = None;
+                return Ok(());
+            }
+        };
+        if self.clients.len() >= MOST_CLIENTS {
+            self.clients.pop_first();
+        }
+        self.last_client = self.last_client.wrapping_add(1);
+        let channel: Channel<Answer, Request> = socket.into();
+        self.poller.add(&channel, Interest::Read, Source::Client(self.last_client).number())?;
+        self.clients.insert(self.last_client, Client { channel, uid });
+        Ok(())
+    }
+
+    /// Everybody gets one answer.
+    fn hear_client(&mut self, id: ClientId) -> io::Result<()> {
+        let Some(Client { channel, uid }) = self.clients.get(&id) else { return Ok(()) };
+        let uid = *uid;
+        match channel.try_receive() {
+            Ok(Received::Nothing) => return Ok(()),
+            Ok(Received::Message(request, _)) => {
+                self.look_at_front()?;
+                self.tell(Event::Request(id, uid, request))?;
+            }
+            Ok(Received::Closed) => {}
+            Err(e) => {
+                log!("user {uid} asks for something that this version does not know: {e}");
+                self.answer(id, &Answer::Refused("this version of mrrpd does not know that request".to_owned()));
+            }
+        }
+        // Closing it also takes it out of the poller.
+        self.clients.remove(&id);
+        Ok(())
+    }
+
+    fn answer(&self, id: ClientId, answer: &Answer) {
+        let Some(Client { channel, uid }) = self.clients.get(&id) else { return };
+        if let Err(e) = channel.send(answer) {
+            log!("answering user {uid}: {e}");
+        }
+    }
+
+    fn add_processes(&self, mut status: Status, workers: &[(Role, WorkerId)]) -> Status {
+        let of_workers = workers.iter().filter_map(|&(role, worker)| {
+            let id = match role {
+                Role::Greeter => process::id_of(self.programs.get(&worker)?),
+                _ => self.workers.get(&worker)?.id,
+            };
+            Some((role, id?))
+        });
+        let all = std::iter::once((Role::Daemon, std::process::id())).chain(of_workers);
+        // One that is gone by now is left out.
+        let measure = |(role, id)| Some(control::Process { role, id, memory: process::memory_of(id).ok()? });
+        status.processes = all.filter_map(measure).collect();
+        status
     }
 
     // Helpers
 
     /// Tells the boot splash something. If it cannot be told, the answer is
     /// there at once.
-    fn ask_splash(&mut self, args: &[&str], answer: Answer) -> Option<Event> {
+    fn ask_splash(&mut self, args: &[&str], report: Report) -> Option<Event> {
         // Most computers have none.
-        let is_told = Path::new(PLYMOUTH).exists() && self.run_helper(PLYMOUTH, args, Some(answer));
-        (!is_told).then(|| answer(false))
+        let is_told = Path::new(PLYMOUTH).exists() && self.run_helper(PLYMOUTH, args, Some(report));
+        (!is_told).then(|| report(false))
     }
 
     /// Runs a program that does something for the daemon, without waiting.
     /// Returns whether it runs.
-    fn run_helper(&mut self, program: &str, args: &[&str], answer: Option<Answer>) -> bool {
+    fn run_helper(&mut self, program: &str, args: &[&str], report: Option<Report>) -> bool {
         let what = format!("{program} {}", args.join(" "));
         let start = || -> io::Result<Helper> {
             let mut command = Command::new(program);
-            command.args(args).stdin(Stdio::null()).env_remove("NOTIFY_SOCKET");
+            command.args(args).stdin(Stdio::null());
+            service::hide_from(&mut command);
             process::reset_signals(&mut command);
-            let process = command.spawn()?;
-            let pidfd = process::pidfd(&process)?;
-            Ok(Helper { process, pidfd, what: what.clone(), answer })
+            let child = command.spawn()?;
+            let pidfd = process::pidfd(&child)?;
+            Ok(Helper { process: Started { child, pidfd }, what: what.clone(), report })
         };
         let id = self.last_helper.wrapping_add(1);
         let started = start().and_then(|helper| {
-            self.poller.add(&helper.pidfd, Interest::Read, Source::Helper(id).number())?;
+            self.poller.add(&helper.process.pidfd, Interest::Read, Source::Helper(id).number())?;
             Ok(helper)
         });
         match started {
@@ -499,16 +710,26 @@ impl Daemon {
 
     fn on_helper(&mut self, id: u32) -> io::Result<()> {
         let Some(helper) = self.helpers.get_mut(&id) else { return Ok(()) };
-        let Some(status) = helper.process.try_wait()? else { return Ok(()) };
-        let answer = helper.answer;
+        let Some(status) = helper.process.child.try_wait()? else { return Ok(()) };
+        let report = helper.report;
         // Without a boot splash, there is nobody to tell anything.
-        if !status.success() && answer.is_none() {
+        if !status.success() && report.is_none() {
             log!("{}: {}", helper.what, Ending(status));
         }
-        self.poller.remove(&helper.pidfd)?;
+        self.poller.remove(&helper.process.pidfd)?;
         self.helpers.remove(&id);
-        answer.map_or(Ok(()), |answer| self.tell(answer(status.success())))
+        report.map_or(Ok(()), |report| self.tell(report(status.success())))
     }
+}
+
+fn listen(poller: &Poller) -> io::Result<Listener> {
+    let path = Path::new(control::SOCKET);
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let listener = Listener::bind(path)?;
+    poller.add(&listener, Interest::Read, Source::Listener.number())?;
+    Ok(listener)
 }
 
 /// Reads the configuration and keeps the little of it that the daemon needs.
@@ -550,15 +771,6 @@ fn describe_vt(number: u32) -> String {
     }
 }
 
-/// `sd_notify(3)`. Does nothing when systemd has not started this program.
-fn tell_systemd(state: &str) {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return };
-    let sent = UnixDatagram::unbound().and_then(|socket| socket.send_to(state.as_bytes(), path));
-    if let Err(e) = sent {
-        log!("telling systemd {state}: {e}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,10 +784,13 @@ mod tests {
             Source::Worker(WorkerId::MAX),
             Source::Process(300),
             Source::Helper(7),
+            Source::Program(2),
+            Source::Listener,
+            Source::Client(ClientId::MAX),
         ] {
             assert_eq!(Source::from_number(source.number()), Some(source));
         }
-        assert_eq!(Source::from_number(9), None);
+        assert_eq!(Source::from_number(255), None);
     }
 
     #[test]

@@ -8,6 +8,13 @@
 //! More messages come with the milestones that need them. Adding a variant
 //! at the end of an enum keeps the others as they are; any other change
 //! needs a new [`VERSION`].
+//!
+//! Some may not change at all. A session goes on when the daemon is replaced
+//! by a newer one, and its worker is as old as the session. What the two say
+//! to each other then is [`ToWorker::WhoAreYou`], [`ToWorker::Release`] and
+//! [`ToWorker::KillGreeter`] one way, and [`FromWorker::Here`],
+//! [`FromWorker::Ended`] and [`FromWorker::Log`] the other. A test below
+//! knows them byte by byte.
 
 use std::fmt;
 
@@ -21,7 +28,7 @@ use crate::session::SessionId;
 use crate::state::State;
 
 /// The first message on a socket carries it.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 /// The longest encoded message.
 pub const MAX_LEN: usize = 4096;
@@ -197,6 +204,9 @@ pub enum ToWorker {
     Release { explain: bool },
     /// The login screen does not answer, or does not go: kill it.
     KillGreeter,
+    /// From a daemon that has not started this worker, but has taken it over
+    /// from the one before. Wants [`FromWorker::Here`].
+    WhoAreYou,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,9 +267,10 @@ pub enum FromWorker {
     Denied { retry_after_ms: u32 },
     /// This user may log in. Modules may have changed the name, and the
     /// session is the one that will be started: none if it is a [`Program`].
-    Accepted { user: String, session: Option<SessionId>, running: Option<Running> },
-    /// logind knows the session, and its VT is ready to come to the front.
-    SessionOpen,
+    Accepted { user: String, uid: u32, session: Option<SessionId>, running: Option<Running> },
+    /// logind knows the session, by this name, and its VT is ready to come to
+    /// the front.
+    SessionOpen { id: Option<String> },
     /// The session could not be opened. The worker ends by itself.
     Failed { reason: String },
     /// The desktop, or the login screen, has ended or did not start.
@@ -267,6 +278,39 @@ pub enum FromWorker {
     /// After [`ToWorker::Release`], if that wants to know why the session has
     /// ended: the last lines it wrote.
     Log(Vec<String>),
+    /// The desktop, or the login screen, runs. Carries a pidfd of its first
+    /// process: that tells the daemon about its end when the worker cannot.
+    Started,
+    /// The answer to [`ToWorker::WhoAreYou`]. Carries the same pidfd as
+    /// [`Self::Started`], if that process still runs.
+    Here(Here),
+}
+
+/// A session, as its worker describes it to a daemon that has not seen it
+/// begin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Here {
+    /// What the worker speaks, for the journal. All that is said from here on
+    /// is the same in every version.
+    pub version: u32,
+    /// The worker's own process.
+    pub process: u32,
+    pub user: String,
+    pub uid: u32,
+    pub session: Option<SessionId>,
+    /// What logind calls it.
+    pub id: Option<String>,
+    pub vt: u32,
+    pub state: SessionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionState {
+    /// It is open, but its desktop has never been started.
+    Waiting,
+    Running,
+    /// The desktop has ended, and the worker answers for its VT.
+    Ended,
 }
 
 /// A graphical session that a user already has on this seat, whoever has
@@ -349,7 +393,41 @@ mod tests {
         there_and_back(&ToWorker::Start { version: VERSION, job: Job::Greeter { vt: 1, kind: GreeterKind::Text } });
         there_and_back(&FromWorker::Ended { how: "exit status 0".into() });
         let running = Some(Running { id: "c2".into(), vt: 3 });
-        there_and_back(&FromWorker::Accepted { user: "älice".into(), session: Some(session("mango")), running });
+        there_and_back(&FromWorker::Accepted {
+            user: "älice".into(),
+            uid: 1000,
+            session: Some(session("mango")),
+            running,
+        });
+    }
+
+    /// If this fails, a daemon that is updated loses the sessions that run:
+    /// add a message instead of changing one.
+    #[test]
+    fn what_a_worker_of_another_version_says_and_hears_never_changes() {
+        fn bytes<T: Serialize>(message: &T) -> Vec<u8> {
+            encode(message, &mut buffer()).unwrap().to_vec()
+        }
+        assert_eq!(bytes(&ToWorker::Release { explain: true }), [3, 1]);
+        assert_eq!(bytes(&ToWorker::KillGreeter), [4]);
+        assert_eq!(bytes(&ToWorker::WhoAreYou), [5]);
+        assert_eq!(bytes(&FromWorker::Ended { how: "x".into() }), [4, 1, b'x']);
+        assert_eq!(bytes(&FromWorker::Log(vec!["a".into(), "b".into()])), [5, 2, 1, b'a', 1, b'b']);
+        for (state, number) in [(SessionState::Waiting, 0), (SessionState::Running, 1), (SessionState::Ended, 2)] {
+            let here = Here {
+                version: 6,
+                process: 9,
+                user: "al".into(),
+                uid: 1000,
+                session: Some(session("sway")),
+                id: Some("c2".into()),
+                vt: 3,
+                state,
+            };
+            let mut expected = vec![7, 6, 9, 2, b'a', b'l', 0xe8, 7, 1, 4, b's', b'w', b'a', b'y', 1, 2, b'c', b'2', 3];
+            expected.push(number);
+            assert_eq!(bytes(&FromWorker::Here(here)), expected);
+        }
     }
 
     #[test]
