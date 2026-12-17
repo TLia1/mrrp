@@ -28,6 +28,12 @@ The package is called `mrrp` and installs:
 
 `cargo xtask dist --for fedora` (or `debian`, `opensuse`) lays out the same files with the PAM files for that one, and a package can take them from there. What is left to its packager: the users and folders, which systemd's own macros or hooks create from the two files in `/usr/lib`, the font cache, the [policy for SELinux](../install.md#selinux), and openSUSE's wish to have PAM files in `/usr/lib/pam.d`, where `mrrp doctor` finds them too.
 
+## Releases
+
+Pushing a tag such as `v1.0.0` runs [`release.yml`](../../.github/workflows/release.yml): all of CI, then a check that the tag is the workspace's version, then `cargo xtask dist` once for Arch and once for each of the others. The release on GitHub gets `mrrp-VERSION-x86_64-DISTRIBUTION.tar.gz` for each, `mrrp-preview-VERSION-x86_64.tar.gz`, and `SHA256SUMS`. Each tarball holds the files as they are installed, from `/`. They are built on Ubuntu 24.04, so they need its glibc (2.39) or a newer one.
+
+After changing the version in `Cargo.toml`, run `cargo update --workspace`, and `cargo update -p mrrp-core` in `fuzz/`, so the lock files have it too: CI builds with `--locked`.
+
 ## The unit
 
 This is [`packaging/mrrp.service`](../../packaging/mrrp.service):

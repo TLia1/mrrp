@@ -1,0 +1,77 @@
+name: Release
+
+# Push a tag named after the workspace's version, such as v1.0.0, to make a
+# release of it. All of CI runs first; the tag and Cargo.toml must agree.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LIBRARIES: >-
+    libpam0g-dev libseat-dev libinput-dev libxkbcommon-dev libudev-dev libfontconfig-dev
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build and publish
+    needs: ci
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the libraries that the programs link
+        run: sudo apt-get update && sudo apt-get install --yes $LIBRARIES
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Check that the tag is the workspace's version
+        id: version
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "mrrpd") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # `cargo xtask dist` lays out each package as it is installed
+      # (docs/development/packaging.md). The programs are built once; each
+      # distribution only gets its own PAM files.
+      - name: Lay out and pack the files of the packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          pack() {
+            tar --create --gzip --file "release/$1" \
+              --sort=name --owner=0 --group=0 --numeric-owner \
+              --mtime="@$(git log -1 --format=%ct)" \
+              --directory "$2" .
+          }
+          arch=$(uname -m)
+          cargo xtask dist
+          pack "mrrp-$VERSION-$arch-arch.tar.gz" target/dist/mrrp
+          pack "mrrp-preview-$VERSION-$arch.tar.gz" target/dist/mrrp-preview
+          for distribution in debian fedora opensuse; do
+            cargo xtask dist --for "$distribution"
+            pack "mrrp-$VERSION-$arch-$distribution.tar.gz" target/dist/mrrp
+          done
+          cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --verify-tag --generate-notes --title "Mrrp ${GITHUB_REF_NAME#v}"
