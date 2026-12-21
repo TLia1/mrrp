@@ -120,10 +120,19 @@ logind never starts a getty on VT 1, so Ctrl+Alt+F1 can always mean "login scree
 
 1. `plymouth deactivate` (21 ms): Plymouth lets go of the display but leaves its picture. It fails at once if there is no splash.
 2. The daemon takes VT 1, in graphics mode.
-3. The greeter starts and draws its first frame.
-4. `plymouth quit --retain-splash`.
+3. The greeter starts. If the splash is Mlem, the daemon gives it the splash's last pictures right after its first message, and the theme can start from them (`Mrrp.splash`).
+4. The greeter draws its first frame.
+5. `plymouth quit --retain-splash`.
 
-With autologin there is no login screen to draw. The greeter program still runs, but only to watch: it draws nothing, says goodbye as soon as it has the graphics cards, and reports the session's first frame. Step 4 follows then. Esc still stops the login, and Ctrl+Alt+F-keys work. If the login fails, or if no session has started after 5 s, the greeter draws after all and takes the place of the splash.
+Mlem writes `/run/mlem/handoff.toml` before it answers `deactivate`: for each monitor, its connector, its mode, and a file beside it with its last frame, as raw `XRGB8888`. Only root may read the frames. The daemon checks that the folder, the record and each frame are root's and that nobody else may write them, that a frame has the size its mode says, and that its name is one of Mlem's; then it sends the greeter the file itself, open for reading, with `ToGreeter::Splash`. Nothing is copied, and Mlem may delete the files at `quit` while the greeter reads them.
+
+| Decision | Why | Rejected |
+| --- | --- | --- |
+| The daemon opens the frames, and passes the open files | The greeter is not root and may not open them; an open file needs no copy and no `memfd` | Frames readable by everyone: they are pictures of the screen |
+| The theme decides what to do with the picture, with `SplashCover` ready-made | A theme may want to move what is in it, not only fade it | The greeter fading every theme in over it: a theme that starts from the picture would be faded twice |
+| A new message at the end of `ToGreeter` | The others stay as they were, so the version stays 6 | A field in `Hello`, which would need a new version |
+
+With autologin there is no login screen to draw. The greeter program still runs, but only to watch: it draws nothing, says goodbye as soon as it has the graphics cards, and reports the session's first frame. Step 5 follows then. Esc still stops the login, and Ctrl+Alt+F-keys work. If the login fails, or if no session has started after 5 s, the greeter draws after all and takes the place of the splash.
 
 The text greeter needs the console, so it starts after a plain `plymouth quit`. The same happens when the service stops while the splash is there. A splash that does not answer within 2 s is killed.
 

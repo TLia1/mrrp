@@ -12,6 +12,7 @@ use mrrp_core::config::{self, Config, Problem};
 use mrrp_sys::log;
 use mrrp_sys::poller::{Interest, Poller};
 use mrrp_theme::{Choices, Request, Theme, View, Windows};
+use slint::Image;
 use slint::SharedString;
 use slint::platform::{PointerEventButton, WindowEvent};
 
@@ -45,6 +46,8 @@ pub struct Screens {
     by_touch: bool,
     /// Monitors that do not work with the mode from `mrrp.toml`.
     refused: Vec<String>,
+    /// The boot splash's last picture on each monitor, by its name.
+    splashes: Vec<(String, Image)>,
 }
 
 /// What [`Screens::draw`] has found out.
@@ -81,7 +84,18 @@ impl Screens {
             pointer: None,
             by_touch: false,
             refused: Vec::new(),
+            splashes: Vec::new(),
         }
+    }
+
+    /// The boot splash's last picture on the monitor `output`, for the theme
+    /// there, now or when it is set up.
+    pub fn splash(&mut self, output: String, picture: Image) {
+        for display in self.displays.iter().filter(|display| display.name == output) {
+            display.screen.set_splash(&picture);
+        }
+        self.splashes.retain(|(name, _)| *name != output);
+        self.splashes.push((output, picture));
     }
 
     /// What is wrong with the theme, as far as it has been shown.
@@ -198,6 +212,9 @@ impl Screens {
         let display = Display::new(&monitor.name, monitor.built_in, output, scale, theme, &self.asks);
         let display = display.map_err(io::Error::other)?;
         display.screen.update(&self.view);
+        if let Some((_, picture)) = self.splashes.iter().find(|(name, _)| *name == monitor.name) {
+            display.screen.set_splash(picture);
+        }
         Ok(display)
     }
 

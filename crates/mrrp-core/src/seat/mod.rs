@@ -159,6 +159,10 @@ pub enum Action {
     /// Make the boot splash let go of the screen, but leave its picture there.
     /// Answered by [`Event::SplashHeld`].
     HoldSplash,
+    /// Give the login screen the pictures that the boot splash has left, if
+    /// it has said what they are: they are root's to read
+    /// ([`crate::splash`]).
+    GiveSplash,
     /// End the boot splash, and take its picture away unless something else
     /// is on the screen already. Answered by [`Event::SplashEnded`].
     EndSplash {
@@ -828,6 +832,10 @@ impl Seat {
         self.act(Action::Keep(id));
         let remembered = if self.rules.remember { self.remembered.for_message() } else { State::default() };
         self.tell_greeter(ToGreeter::Hello { version: VERSION, remembered });
+        // Before its first frame, which can then be the splash's last.
+        if self.splash == Splash::Held {
+            self.act(Action::GiveSplash);
+        }
         if let Some(notice) = self.notice.clone() {
             self.tell_greeter(ToGreeter::Notice(notice));
         }

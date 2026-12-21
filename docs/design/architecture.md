@@ -78,6 +78,7 @@ pub enum ToGreeter {
     Notice(String),                              // why this is not the expected login screen
     Ping,                                        // every 5 s while a login screen is shown
     Exit,
+    Splash { output: String, width: u32, height: u32 }, // carries a file: Mlem's last picture
 }
 
 /// Worker to greeter, on their own socket.

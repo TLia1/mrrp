@@ -58,6 +58,10 @@ struct Arguments {
     /// Use only the font that is part of Mrrp, as if no other was installed
     #[arg(long)]
     no_fonts: bool,
+    /// A picture as the boot splash would leave it, for a theme that starts
+    /// from Mrrp.splash: a PNG, stretched to the monitor
+    #[arg(long, value_name = "FILE")]
+    splash: Option<PathBuf>,
     /// Write one picture to this PNG file, without opening a window
     #[arg(long, value_name = "FILE")]
     screenshot: Option<PathBuf>,
@@ -85,6 +89,16 @@ fn report(problems: &[Problem]) -> bool {
 }
 
 /// One picture, after every animation has come to its end.
+/// A PNG as the boot splash's last picture, stretched to the monitor, as
+/// Mlem would leave one of that size.
+fn splash(file: &Path, monitor: Monitor) -> Result<slint::Image, String> {
+    let picture = image::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let picture =
+        picture.resize_exact(monitor.width, monitor.height, image::imageops::FilterType::Triangle).into_rgb8();
+    let buffer = slint::SharedPixelBuffer::clone_from_slice(picture.as_raw(), monitor.width, monitor.height);
+    Ok(slint::Image::from_rgb8(buffer))
+}
+
 fn screenshot(mut stage: Stage, play: &mut Play, windows: &Windows, file: &Path) -> Result<bool, String> {
     windows.stop_time(Duration::ZERO);
     let is_broken = report(&stage.load().map_err(|e| e.to_string())?);
@@ -113,7 +127,10 @@ fn run(arguments: Arguments) -> Result<bool, String> {
     fonts.install().map_err(|e| e.to_string())?;
     let windows = Windows::install().map_err(|e| e.to_string())?;
     let monitor = Monitor { width: arguments.size.0, height: arguments.size.1, scale: arguments.scale };
-    let stage = Stage::new(windows.clone(), &source, language, options, monitor, arguments.monitors.into());
+    let mut stage = Stage::new(windows.clone(), &source, language, options, monitor, arguments.monitors.into());
+    if let Some(file) = &arguments.splash {
+        stage.splash = Some(splash(file, monitor)?);
+    }
     match &arguments.screenshot {
         Some(file) => screenshot(stage, &mut play, &windows, file),
         None => desktop::show(stage, play, arguments.data).map(|()| true),

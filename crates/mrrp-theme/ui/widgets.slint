@@ -334,3 +334,34 @@ export component Notice inherits Rectangle {
         overflow: elide;
     }
 }
+
+// The boot splash's last picture, over the whole monitor: it stays as it
+// is for `hold`, so that the first frame is the splash's last, and then
+// fades into the login screen under it. Put it last, so that it is on top.
+// Without a picture from Mlem it is not there (docs/themes.md, "Starting
+// from the boot splash").
+export component SplashCover inherits Image {
+    in property <duration> hold: 300ms;
+    in property <duration> fade: 600ms;
+    property <bool> has-picture: Mrrp.splash.width > 0;
+    property <bool> fading;
+
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    source: Mrrp.splash;
+    image-fit: fill;
+    visible: root.has-picture && root.opacity > 0;
+    opacity: root.fading ? 0 : 1;
+    animate opacity { duration: root.fade; }
+
+    // It runs from the moment the picture comes.
+    Timer {
+        interval: root.hold;
+        running: root.has-picture && !root.fading;
+        triggered => {
+            root.fading = true;
+        }
+    }
+}

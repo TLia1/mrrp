@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -30,7 +30,7 @@ use mrrp_sys::socket::{Listener, Socket};
 use mrrp_sys::vt::{ActiveVt, Vt};
 use mrrp_sys::{During, log, service};
 
-use crate::ownership;
+use crate::{ownership, splash};
 
 /// Says that the daemon has been started since the computer was, also after
 /// a crash or an update.
@@ -320,6 +320,11 @@ impl Daemon {
                 }
             }
             Action::HoldSplash => return Ok(self.ask_splash(&["deactivate"], Event::SplashHeld)),
+            Action::GiveSplash => {
+                for (message, file) in splash::frames() {
+                    self.tell_greeter_with(&message, Some(file.as_fd()));
+                }
+            }
             Action::EndSplash { is_covered } => {
                 let args: &[&str] = if is_covered { &["quit", "--retain-splash"] } else { &["quit"] };
                 return Ok(self.ask_splash(args, |_| Event::SplashEnded));
@@ -493,8 +498,13 @@ impl Daemon {
     /// Without a login screen, or with one that does not listen, things go
     /// on: nothing here depends on it.
     fn tell_greeter(&self, message: &ToGreeter, socket: Option<Socket>) {
+        self.tell_greeter_with(message, socket.as_ref().map(AsFd::as_fd));
+    }
+
+    /// The same with any descriptor, such as a file.
+    fn tell_greeter_with(&self, message: &ToGreeter, descriptor: Option<BorrowedFd<'_>>) {
         if let Some((_, channel)) = &self.greeter
-            && let Err(e) = channel.send_with(message, socket.as_ref().map(AsFd::as_fd))
+            && let Err(e) = channel.send_with(message, descriptor)
         {
             log!("telling the login screen: {e}");
         }

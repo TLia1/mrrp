@@ -2,7 +2,8 @@
 //! daemon or the worker wakes it (docs/design/input.md).
 
 use std::cell::RefCell;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::thread;
@@ -14,6 +15,7 @@ use mrrp_core::layouts::Names;
 use mrrp_core::message::{Answer, FromGreeter, Prompt, ToGreeter};
 use mrrp_core::seat::CARD_WAIT;
 use mrrp_core::session::Locale;
+use mrrp_core::splash;
 use mrrp_sys::channel::{Channel, Received};
 use mrrp_sys::clock::{Alarm, Formatter, Ring};
 use mrrp_sys::poller::{Interest, Poller};
@@ -653,6 +655,9 @@ impl App {
                 Received::Message(ToGreeter::Conversation { attempt }, descriptor) => {
                     self.meet_worker(attempt, descriptor)?;
                 }
+                Received::Message(ToGreeter::Splash { output, width, height }, Some(descriptor)) => {
+                    self.take_splash(output, (width, height), descriptor);
+                }
                 Received::Message(ToGreeter::Beside { attempt }, descriptor) => {
                     if let Some(descriptor) = descriptor.filter(|_| self.login.expects_beside(attempt)) {
                         self.last_beside += 1;
@@ -672,6 +677,24 @@ impl App {
                 }
                 Received::Nothing => return Ok(true),
             }
+        }
+    }
+
+    /// The boot splash's last picture on a monitor: the theme's first frame
+    /// can be the same (docs/design/handoff.md, "From the boot splash").
+    fn take_splash(&mut self, output: String, (width, height): (u32, u32), descriptor: OwnedFd) {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > splash::MOST_PIXELS {
+            return;
+        }
+        let mut bytes = vec![0; (pixels * 4) as usize];
+        let read = File::from(descriptor).read_exact(&mut bytes);
+        match read.ok().and_then(|()| mrrp_theme::picture_from_xrgb(&bytes, width, height)) {
+            Some(picture) => {
+                log!("{output}: the boot splash's last picture, {width}x{height}");
+                self.screens.splash(output, picture);
+            }
+            None => log!("{output}: the boot splash's last picture cannot be read"),
         }
     }
 

@@ -129,6 +129,12 @@ pub enum ToGreeter {
     /// that waits for a finger. It has things to say, and takes no
     /// [`Answer`].
     Beside { attempt: u32 },
+    /// Carries a file with the boot splash's last picture on the monitor
+    /// `output`: `width` by `height` pixels of raw `XRGB8888`, for the
+    /// theme's `Mrrp.splash` ([`crate::splash`]). Only right after
+    /// [`Self::Hello`], one for each monitor, while the splash holds its
+    /// picture.
+    Splash { output: String, width: u32, height: u32 },
 }
 
 /// Worker to greeter, on their own socket.

@@ -339,7 +339,8 @@ impl Login {
             | ToGreeter::Beside { .. }
             | ToGreeter::Exit
             | ToGreeter::Ping
-            | ToGreeter::Notice(_) => {}
+            | ToGreeter::Notice(_)
+            | ToGreeter::Splash { .. } => {}
         }
     }
 

@@ -190,6 +190,7 @@ export global Mrrp {
     in property <[string]> time-characters;
     in property <string> date;
     in property <string> hostname;
+    in property <image> splash;                // the boot splash's last picture, from Mlem
     in property <bool> can-suspend: true;      // also -hibernate, -restart, -power-off
 
     in property <bool> can-start-clean;        // a session has just failed, so offer:
@@ -207,7 +208,30 @@ export global Mrrp {
 - `can-suspend` and its three sisters are true if the kernel can do it and `greeter.power` in `mrrp.toml` offers it. The daemon checks the second again, and runs `systemctl`.
 - `prompt` and `phase` are enough for passwords, one-time codes and password changes. A theme that shows `prompt` supports them all.
 - `starting` is the cue for a farewell animation. Mrrp waits for it to end, for at most 400 ms.
+- `splash` is what the boot splash left on this monitor, at the monitor's size in pixels, if the splash is [Mlem](https://github.com/tlia1/mlem). With Plymouth, or none, it is empty. See [Starting from the boot splash](#starting-from-the-boot-splash).
 - Properties may be added within a version. Removing or changing one makes a new version, and Mrrp keeps the old one for themes that ask for it.
+
+## Starting from the boot splash
+
+With Mlem as the boot splash, the login screen can grow out of its last picture: `Mrrp.splash` has it, for each monitor. The ready-made `SplashCover` shows it over everything, holds it for 300 ms so that the first frame is the splash's last, and then fades it into the theme in 600 ms. Put it last, so that it is on top:
+
+```slint
+import { SplashCover } from "@mrrp-widgets";
+
+export component Greeter inherits Window {
+    // ...the login screen...
+    SplashCover { }   // hold: 300ms, fade: 600ms
+}
+```
+
+Without Mlem it is not there, and the theme is the same as without it. The default theme has one. A theme can also use `Mrrp.splash` in its own way, such as to move a logo that is in it; `Mrrp.splash.width > 0` says whether there is a picture.
+
+```bash
+mrrp-preview ./my-theme --splash last-frame.png
+```
+
+- The picture is the splash's last frame, drawn again by Mlem for this, not read from the screen. A typed passphrase is never in it.
+- It is seamless only if the greeter keeps the mode that the splash had, which it does when it wants the monitor's preferred mode.
 
 ## A theme from scratch
 

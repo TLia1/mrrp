@@ -344,7 +344,12 @@ impl Greeter {
 
     fn daemon_message(&mut self, message: ToGreeter, descriptor: Option<OwnedFd>) -> io::Result<()> {
         match message {
-            ToGreeter::Hello { .. } | ToGreeter::Exit | ToGreeter::LoggedIn(_) | ToGreeter::Beside { .. } => {}
+            // The text greeter has no picture to start from.
+            ToGreeter::Hello { .. }
+            | ToGreeter::Exit
+            | ToGreeter::LoggedIn(_)
+            | ToGreeter::Beside { .. }
+            | ToGreeter::Splash { .. } => {}
             ToGreeter::Notice(text) => self.screen.line(&text)?,
             ToGreeter::Ping => self.daemon.send(&FromGreeter::Alive)?,
             ToGreeter::Conversation { attempt } => {

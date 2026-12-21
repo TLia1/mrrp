@@ -138,6 +138,8 @@ struct World {
     plymouth_owes: Option<(Event, Instant)>,
     /// The daemon owns the login screen's VT.
     vt_is_held: bool,
+    /// How often the login screen has been given the splash's pictures.
+    splash_given: u32,
     attempts: u32,
     reuse: bool,
     /// PAM's delay, as a person would time it.
@@ -172,6 +174,7 @@ impl World {
             plymouth,
             plymouth_owes: None,
             vt_is_held: false,
+            splash_given: 0,
             front: LOGIN_VT,
             wanted: None,
             workers: BTreeMap::new(),
@@ -223,6 +226,11 @@ impl World {
                 assert!(!is_covered || has_picture || self.may_leave, "the splash ends too early");
                 self.plymouth = Plymouth::Gone;
                 self.plymouth_owes = Some((Event::SplashEnded, self.now));
+            }
+            Action::GiveSplash => {
+                assert_eq!(self.plymouth, Plymouth::Holds, "pictures of a splash that does not hold them");
+                assert!(self.greeter.is_some_and(|screen| !screen.drawn), "pictures for nobody, or too late");
+                self.splash_given += 1;
             }
             Action::KillSplash => {
                 assert!(self.has_splash_taken_too_long(), "the splash has done nothing wrong");
@@ -363,7 +371,9 @@ impl World {
                 self.logged_in = users;
             }
             ToGreeter::Notice(_) => assert_ne!(screen.kind, Graphical, "what is wrong with it?"),
-            ToGreeter::Conversation { .. } | ToGreeter::Beside { .. } => unreachable!("the seat does not see sockets"),
+            ToGreeter::Conversation { .. } | ToGreeter::Beside { .. } | ToGreeter::Splash { .. } => {
+                unreachable!("the seat does not see sockets or files")
+            }
             ToGreeter::Starting { vt, .. } => {
                 screen.showing = Showing::Goodbye;
                 screen.watches = Some(vt);
@@ -1403,6 +1413,7 @@ fn the_splash_stays_until_there_is_another_picture() {
     assert!(world.greeter.is_none(), "the splash still has the screen");
     world.plymouth_answers();
     assert_eq!((world.greeter.is_some(), world.plymouth), (true, Plymouth::Holds));
+    assert_eq!(world.splash_given, 1, "its pictures, for the theme's first frame");
     world.draw();
     assert_eq!(world.plymouth, Plymouth::Gone);
 

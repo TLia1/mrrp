@@ -161,7 +161,8 @@ impl Bridge {
             | ToGreeter::Beside { .. }
             | ToGreeter::Autologin { .. }
             | ToGreeter::LoggedIn(_)
-            | ToGreeter::Notice(_) => {}
+            | ToGreeter::Notice(_)
+            | ToGreeter::Splash { .. } => {}
         }
         std::mem::take(&mut self.effects)
     }

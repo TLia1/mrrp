@@ -62,6 +62,10 @@ export global Mrrp {
     in property <[string]> time-characters;     // the same, one by one, for a clock of boxes
     in property <string> date;
     in property <string> hostname;
+    // The boot splash's last picture on this monitor, at its size in
+    // pixels: a theme can start from it, as SplashCover does. Empty unless
+    // the splash is Mlem (docs/themes.md, "Starting from the boot splash").
+    in property <image> splash;
 
     // A session has just failed: it can be tried without what the user's
     // shell sets.

@@ -3,7 +3,7 @@
 
 import { Mrrp, Phase } from "@mrrp";
 import {
-    CleanButton, Clock, LoginCard, Notice, PowerButtons, SessionButton, Style, UserButtons
+    CleanButton, Clock, LoginCard, Notice, PowerButtons, SessionButton, SplashCover, Style, UserButtons
 } from "@mrrp-widgets";
 
 export component Greeter inherits Window {
@@ -80,4 +80,6 @@ export component Greeter inherits Window {
         color: root.ink.with-alpha(50%);
     }
     if root.primary: Notice { }
+    // Over everything: Mlem's last picture, fading into this one.
+    SplashCover { }
 }

@@ -13,9 +13,9 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use mrrp_core::config::{Options, Problem, Severity, summary};
 use mrrp_core::session::Locale;
 use mrrp_theme::{Images, Monitor, Outside, Request, Screen, Source, Theme, View, Windows};
-use slint::PlatformError;
 use slint::platform::WindowEvent;
 use slint::platform::software_renderer::PremultipliedRgbaColor;
+use slint::{Image, PlatformError};
 
 /// Between two monitors, in pixels.
 const GAP: u32 = 24;
@@ -33,6 +33,8 @@ pub struct Stage {
     asked: Rc<RefCell<Vec<Request>>>,
     /// What is wrong with the theme, for the notice on it.
     pub notice: Option<String>,
+    /// The boot splash's last picture, as `Mrrp.splash` on every monitor.
+    pub splash: Option<Image>,
 }
 
 impl Stage {
@@ -54,6 +56,7 @@ impl Stage {
             screens: Vec::new(),
             asked: Rc::default(),
             notice: None,
+            splash: None,
         }
     }
 
@@ -74,6 +77,9 @@ impl Stage {
         self.screens.clear();
         for index in 0..self.count {
             let screen = theme.show(&self.windows, self.monitor, index == 0, &asks)?;
+            if let Some(splash) = &self.splash {
+                screen.set_splash(splash);
+            }
             let pixels = vec![PremultipliedRgbaColor::default(); (self.monitor.width * self.monitor.height) as usize];
             self.screens.push((screen, pixels));
         }

@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use mrrp_core::config::{Loose, Options, PowerAction, Problem, Recipe, Setting};
 use slint::platform::software_renderer::MinimalSoftwareWindow;
-use slint::{PlatformError, SharedString};
+use slint::{Image, PlatformError, Rgb8Pixel, SharedPixelBuffer, SharedString};
 use slint_interpreter::{ComponentDefinition, ComponentHandle, ComponentInstance, Value};
 
 pub use fonts::Fonts;
@@ -236,6 +236,20 @@ impl fmt::Debug for Theme {
     }
 }
 
+/// A picture of raw `XRGB8888`, four bytes a pixel with blue first, as the
+/// boot splash leaves it. None if there are not that many bytes.
+pub fn picture_from_xrgb(bytes: &[u8], width: u32, height: u32) -> Option<Image> {
+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    if bytes.len() != pixels.checked_mul(4)? {
+        return None;
+    }
+    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(width, height);
+    for (to, &[blue, green, red, _]) in buffer.make_mut_slice().iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *to = Rgb8Pixel { r: red, g: green, b: blue };
+    }
+    Some(Image::from_rgb8(buffer))
+}
+
 /// A theme on one monitor.
 pub struct Screen {
     window: Rc<MinimalSoftwareWindow>,
@@ -271,6 +285,12 @@ impl Screen {
         for (name, value) in view.changes(before.as_ref(), load) {
             self.instance.set_global_property(GLOBAL, name, value).expect("the interface has this property");
         }
+    }
+
+    /// The boot splash's last picture on this monitor, as `Mrrp.splash`.
+    pub fn set_splash(&self, picture: &Image) {
+        let picture = Value::Image(picture.clone());
+        self.instance.set_global_property(GLOBAL, "splash", picture).expect("the interface has this property");
     }
 
     /// What has been chosen on this monitor. It differs from the view after
@@ -319,6 +339,7 @@ mod tests {
 
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use mrrp_core::config::Config;
 
@@ -332,6 +353,8 @@ mod tests {
         screen: Screen,
         asks: Rc<dyn Fn(Request)>,
         asked: Rc<RefCell<Vec<Request>>>,
+        /// What it has drawn: each frame draws only what has changed.
+        drawn: RefCell<Vec<PremultipliedRgbaColor>>,
     }
 
     /// Each test has a thread of its own, and Slint a platform for each.
@@ -342,7 +365,8 @@ mod tests {
         let asks = asked.clone();
         let asks: Rc<dyn Fn(Request)> = Rc::new(move |request| asks.borrow_mut().push(request));
         let screen = theme.show(&windows, MONITOR, primary, &asks).unwrap();
-        Person { theme, windows, screen, asks, asked }
+        let drawn = RefCell::new(vec![PremultipliedRgbaColor::default(); (MONITOR.width * MONITOR.height) as usize]);
+        Person { theme, windows, screen, asks, asked, drawn }
     }
 
     fn in_front_of_the_built_in_theme(primary: bool) -> Person {
@@ -416,7 +440,7 @@ mod tests {
         }
 
         fn picture(&self) -> Vec<(u8, u8, u8)> {
-            let mut picture = vec![PremultipliedRgbaColor::default(); (MONITOR.width * MONITOR.height) as usize];
+            let mut picture = self.drawn.borrow_mut();
             self.screen.window().request_redraw();
             assert!(self.screen.window().draw_if_needed(|renderer| {
                 renderer.render(&mut picture, MONITOR.width as usize);
@@ -452,6 +476,36 @@ mod tests {
             power: vec![PowerAction::Suspend, PowerAction::Restart],
             ..View::default()
         }
+    }
+
+    #[test]
+    fn a_theme_starts_from_the_splash_s_last_picture() {
+        let theme = concat!(
+            "import { SplashCover } from \"@mrrp-widgets\";\n",
+            "export component Greeter inherits Window {\n",
+            "    background: #0000ff;\n",
+            "    SplashCover { }\n",
+            "}\n",
+        );
+        let folder = Folder::new("splash", &[("theme.slint", theme)]);
+        let person = in_front_of(folder.load("").unwrap(), true);
+        let only = |colour| person.picture().iter().all(|pixel| *pixel == colour);
+        let (red, blue) = ((255, 0, 0), (0, 0, 255));
+        person.windows.stop_time(Duration::ZERO);
+        assert!(only(blue), "without Mlem, the theme at once");
+
+        // Red, as Mlem leaves it: XRGB8888, blue first in memory.
+        let pixels = (MONITOR.width * MONITOR.height) as usize;
+        assert!(picture_from_xrgb(&[0, 0, 255, 0].repeat(pixels - 1), MONITOR.width, MONITOR.height).is_none());
+        let splash = picture_from_xrgb(&[0, 0, 255, 0].repeat(pixels), MONITOR.width, MONITOR.height).unwrap();
+        person.screen.set_splash(&splash);
+        person.windows.stop_time(Duration::from_millis(1));
+        assert!(only(red), "the first frame is the splash's last");
+        person.windows.stop_time(Duration::from_millis(250));
+        assert!(only(red), "it holds");
+        person.windows.stop_time(Duration::from_millis(400));
+        person.windows.stop_time(Duration::from_millis(1500));
+        assert!(only(blue), "and then it has faded into the theme");
     }
 
     #[test]

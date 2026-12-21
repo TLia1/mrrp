@@ -13,5 +13,6 @@ pub mod message;
 pub mod offer;
 pub mod seat;
 pub mod session;
+pub mod splash;
 pub mod state;
 mod users;
