@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "mrrp-core",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "postcard",
  "proptest",
@@ -2495,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-dbus"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mrrp-core",
  "mrrp-sys",
@@ -2504,7 +2504,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-greetd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "greetd_ipc",
  "mrrp-core",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-greeter"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "drm 0.15.0",
  "input",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-preview"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "image",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-scenarios"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "drm 0.15.0",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-sys"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "libc",
  "mrrp-core",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-theme"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "image",
  "mrrp-core",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "mrrp-vm-init"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "rustix 1.1.6",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "mrrpd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "mrrp-core",
  "mrrp-sys",
@@ -5440,7 +5440,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
