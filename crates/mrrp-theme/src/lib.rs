@@ -614,7 +614,7 @@ mod tests {
         let guide = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/themes.md")).unwrap();
         let blocks = guide.split("```slint\n").skip(1).map(|rest| rest.split("```").next().unwrap());
         let themes: Vec<&str> = blocks.filter(|block| block.contains("component Greeter")).collect();
-        assert_eq!(themes.len(), 2);
+        assert_eq!(themes.len(), 3);
         for (number, theme) in themes.into_iter().enumerate() {
             // Each needs a platform of its own.
             let name = format!("example-{number}");

@@ -216,10 +216,11 @@ export global Mrrp {
 With Mlem as the boot splash, the login screen can grow out of its last picture: `Mrrp.splash` has it, for each monitor. The ready-made `SplashCover` shows it over everything, holds it for 300 ms so that the first frame is the splash's last, and then fades it into the theme in 600 ms. Put it last, so that it is on top:
 
 ```slint
-import { SplashCover } from "@mrrp-widgets";
+import { LoginCard, SplashCover, Style } from "@mrrp-widgets";
 
 export component Greeter inherits Window {
-    // ...the login screen...
+    background: Style.base;
+    LoginCard { init => { self.focus(); } }
     SplashCover { }   // hold: 300ms, fade: 600ms
 }
 ```
